@@ -1,0 +1,42 @@
+[tasks.build]
+run = "docker compose build"
+[tasks.up]
+run = "docker compose up -d --build"
+[tasks.tunnel]
+run = "docker compose --profile tunnel up -d --build"
+[tasks.gpu]
+run = "docker compose -f compose.yml -f compose.gpu.yml --profile tunnel up -d --build"
+[tasks.logs]
+run = "docker compose logs -f --tail=100"
+[tasks.status]
+run = "docker compose ps"
+[tasks.down]
+run = "docker compose down"
+[tasks.test]
+run = "python -m pytest -q tests"
+
+[tasks.kvm]
+run = "docker compose -f compose.yml -f compose.kvm.yml up -d --build"
+[tasks.kvm-tunnel]
+run = "docker compose -f compose.yml -f compose.kvm.yml --profile tunnel up -d --build"
+[tasks.kvm-logs]
+run = "docker compose -f compose.yml -f compose.kvm.yml logs -f --tail=100 runner"
+[tasks.kvm-console]
+run = "docker compose -f compose.yml -f compose.kvm.yml exec runner socat - UNIX-CONNECT:/vm/console.sock"
+[tasks.kvm-down]
+run = "docker compose -f compose.yml -f compose.kvm.yml down"
+
+[tasks.maintenance-check]
+run = "sudo python3 scripts/check-maintenance.py --public"
+[tasks.maintenance-logs]
+run = "sudo journalctl -u universal-sandbox-factory -u universal-sandbox-admin -f"
+
+[tasks.setup]
+raw = true
+description = "Configure and install primary sandbox, maintenance MCP and factory (operator review required)"
+run = "bash scripts/setup-all.sh"
+
+[tasks."setup:tunnel"]
+raw = true
+description = "Create or verify permanent Cloudflare tunnels using browser login"
+run = "bash scripts/setup-tunnel.sh"

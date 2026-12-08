@@ -1,0 +1,8 @@
+[Unit]
+Description=Optional Universal Sandbox health watchdog
+[Timer]
+OnBootSec=3min
+OnUnitActiveSec=1min
+Unit=universal-sandbox-watchdog.service
+[Install]
+WantedBy=timers.target

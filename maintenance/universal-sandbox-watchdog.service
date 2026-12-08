@@ -1,0 +1,11 @@
+[Unit]
+Description=Check and repair running Universal Sandbox services after repeated failures
+After=universal-sandbox-admin.service
+Requires=universal-sandbox-admin.service
+[Service]
+Type=oneshot
+User=sandbox-deploy
+Group=sandbox-deploy
+WorkingDirectory=/opt/universal-sandbox/control
+ExecStart=/usr/bin/python3 -m maintenance.watchdog
+TimeoutStartSec=10min

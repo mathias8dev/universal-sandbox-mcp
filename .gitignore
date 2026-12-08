@@ -1,0 +1,11 @@
+.env
+.env.*
+!.env.example
+# Generated deployment config and local data
+/deploy/realm.generated.json
+__pycache__/
+.pytest_cache/
+.venv/
+*.pyc
+.maintenance.env
+/deploy/maintenance-realm.generated.json

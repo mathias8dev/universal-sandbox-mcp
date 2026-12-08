@@ -1,0 +1,24 @@
+# Use instead of the GPU override. Requires Docker Compose >=2.24.4 and Linux /dev/kvm.
+services:
+  runner:
+    build: !override
+      context: .
+      dockerfile: kvm/Dockerfile
+    volumes: !override
+      - vm-disk:/vm
+    devices:
+      - /dev/kvm:/dev/kvm
+    environment:
+      KVM_CPUS: ${KVM_CPUS:-auto}
+      KVM_RAM_MB: ${KVM_RAM_MB:-auto}
+      KVM_DISK_GB: ${KVM_DISK_GB:-100}
+      KVM_SSH_PUBLIC_KEY: ${KVM_SSH_PUBLIC_KEY:-}
+    stop_grace_period: 3m
+    healthcheck:
+      test: [CMD, curl, -fsS, 'http://127.0.0.1:8001/health']
+      interval: 15s
+      timeout: 5s
+      retries: 20
+      start_period: 30m
+volumes:
+  vm-disk:

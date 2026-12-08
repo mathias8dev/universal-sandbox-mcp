@@ -1,0 +1,5 @@
+# Optional. Set KVM_SSH_PUBLIC_KEY before first boot; never expose SSH publicly.
+services:
+  runner:
+    ports:
+      - '127.0.0.1:2222:2222'

@@ -1,0 +1,17 @@
+[Unit]
+Description=Universal Sandbox fixed-operation local admin supervisor
+After=docker.service
+Requires=docker.service
+[Service]
+Type=simple
+User=root
+WorkingDirectory=/opt/universal-sandbox/control
+EnvironmentFile=/etc/universal-sandbox/admin.env
+ExecStart=/usr/bin/python3 -m maintenance.admin
+Restart=always
+RestartSec=3
+UMask=0077
+RuntimeDirectory=universal-sandbox-admin
+RuntimeDirectoryMode=0750
+[Install]
+WantedBy=multi-user.target

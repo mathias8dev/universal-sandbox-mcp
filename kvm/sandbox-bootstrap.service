@@ -1,0 +1,17 @@
+[Unit]
+Description=Initial provisioning of Universal Sandbox guest
+Wants=network-online.target
+After=network-online.target cloud-final.service
+ConditionPathExists=!/var/lib/sandbox/bootstrap-complete
+StartLimitIntervalSec=0
+
+[Service]
+Type=oneshot
+ExecStart=/usr/local/sbin/sandbox-runner-install
+Restart=on-failure
+RestartSec=30
+TimeoutStartSec=infinity
+RemainAfterExit=yes
+
+[Install]
+WantedBy=multi-user.target

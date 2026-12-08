@@ -1,0 +1,16 @@
+[Unit]
+Description=Universal Sandbox guest execution engine
+Wants=network-online.target
+After=network-online.target
+
+[Service]
+Type=simple
+User=root
+ExecStart=/usr/local/sbin/sandbox-runner-start
+Restart=on-failure
+RestartSec=5
+KillMode=control-group
+TimeoutStopSec=30
+
+[Install]
+WantedBy=multi-user.target

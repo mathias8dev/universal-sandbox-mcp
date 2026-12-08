@@ -1,0 +1,24 @@
+[Unit]
+Description=Universal Sandbox maintenance MCP and rootless child MCP factory
+After=network-online.target universal-sandbox-admin.service
+Wants=network-online.target universal-sandbox-admin.service
+[Service]
+Type=simple
+User=sandbox-deploy
+Group=sandbox-deploy
+WorkingDirectory=/opt/universal-sandbox/control
+EnvironmentFile=/etc/universal-sandbox/factory.env
+Environment=HOME=/home/sandbox-deploy
+Environment=XDG_RUNTIME_DIR=/run/universal-sandbox-factory
+RuntimeDirectory=universal-sandbox-factory
+RuntimeDirectoryMode=0700
+RuntimeDirectoryPreserve=yes
+KillMode=process
+ExecStart=/opt/universal-sandbox/maintenance-venv/bin/uvicorn maintenance.server:app --host 127.0.0.1 --port 8775 --workers 1 --no-access-log
+Restart=always
+RestartSec=3
+UMask=0077
+Delegate=yes
+# Rootless Podman uses newuidmap/newgidmap; NoNewPrivileges must not be set on the host service.
+[Install]
+WantedBy=multi-user.target
