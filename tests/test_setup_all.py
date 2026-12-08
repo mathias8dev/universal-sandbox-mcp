@@ -9,7 +9,7 @@ ROOT=Path(__file__).resolve().parents[1]
 def checkout(tmp_path):
     root=tmp_path/'checkout'; scripts=root/'scripts'; scripts.mkdir(parents=True)
     (root/'deploy').mkdir()
-    for name in ('setup.py','setup-all.sh','ensure-cloudflared.sh'):
+    for name in ('setup.py','setup-all.sh','ensure-cloudflared.sh','check-ports.py'):
         shutil.copy2(ROOT/'scripts'/name,scripts/name)
     # Replace the fixed system path ONLY in the test copy, so tests work even on an installed host.
     script=scripts/'setup-all.sh'
@@ -17,11 +17,12 @@ def checkout(tmp_path):
     for name in ('compose.yml','compose.gpu.yml','compose.kvm.yml'):
         (root/name).touch()
     (scripts/'install-maintenance.sh').write_text('#!/bin/bash\nprintf "install %s\\n" "$*" >> "$MOCK_LOG"\n')
+    (scripts/'reconcile-oauth.py').write_text('print("mock OAuth reconciliation")\n')
     (scripts/'check-maintenance.py').write_text('import os\nwith open(os.environ["MOCK_LOG"],"a") as f: f.write("check\\n")\n')
     bindir=tmp_path/'bin'; bindir.mkdir()
     for name,body in {'docker':'printf "docker %s\\n" "$*" >> "$MOCK_LOG"', 'systemctl':'printf "systemctl %s\\n" "$*" >> "$MOCK_LOG"', 'sudo':'if [[ $1 == -v ]]; then exit 0; fi; exec "$@"'}.items():
         p=bindir/name; p.write_text('#!/bin/bash\n'+body+'\n'); p.chmod(0o755)
-    env=dict(os.environ,PATH=str(bindir)+':'+os.environ['PATH'],MOCK_LOG=str(tmp_path/'commands.log'),SETUP_MODE='gpu',SETUP_MCP_HOST='sandbox.example.com',SETUP_AUTH_HOST='auth.example.com',SETUP_MAINT_HOST='maintenance.example.com',SETUP_MAINT_AUTH_HOST='auth-maintenance.example.com',SETUP_FACTORY_ZONE='example.com',SETUP_MAIN_TUNNEL='0',SETUP_WATCHDOG='1',SETUP_TUNNEL_MODE='manual')
+    env=dict(os.environ,PATH=str(bindir)+':'+os.environ['PATH'],MOCK_LOG=str(tmp_path/'commands.log'),SETUP_MODE='gpu',SETUP_MCP_HOST='sandbox.example.com',SETUP_AUTH_HOST='auth.example.com',SETUP_MAINT_HOST='maintenance.example.com',SETUP_MAINT_AUTH_HOST='auth-maintenance.example.com',SETUP_FACTORY_ZONE='example.com',SETUP_MAIN_TUNNEL='0',SETUP_WATCHDOG='1',SETUP_TUNNEL_MODE='manual',SETUP_MCP_PORT='28765',SETUP_AUTH_PORT='28766',SETUP_MAINT_PORT='28775',SETUP_MAINT_AUTH_PORT='28776',SETUP_MAINT_KC_PORT='28786')
     return root,env
 
 def run(root,env):
@@ -70,6 +71,6 @@ def test_named_flow_defaults_and_sequence(tmp_path):
     result=run(root,env)
     assert result.returncode==0,result.stderr
     log=Path(env['MOCK_LOG']).read_text()
-    assert '--auth auth-sandbox.example.com --maintenance maintenance-sandbox.example.com --maintenance-auth auth-maintenance-sandbox.example.com --zone example.com --wildcard' in log
+    assert '--auth auth-sandbox.example.com --maintenance maintenance-sandbox.example.com --maintenance-auth auth-maintenance-sandbox.example.com --zone example.com --ports 28765 28766 28775 28776 --wildcard' in log
     assert log.index('named --login-only')<log.index('up -d --build')<log.index('named --main')
     assert 'https://maintenance-sandbox.example.com/mcp' in result.stdout

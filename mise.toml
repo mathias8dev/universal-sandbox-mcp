@@ -40,3 +40,18 @@ run = "bash scripts/setup-all.sh"
 raw = true
 description = "Create or verify permanent Cloudflare tunnels using browser login"
 run = "bash scripts/setup-tunnel.sh"
+
+[tasks.reconcile]
+raw = true
+description = "Operator-only: reconcile reviewed sources, deployed service configuration and OAuth (preserves secrets and volumes)"
+run = "sudo python3 scripts/reconcile-install.py"
+
+[tasks."reconcile:oauth"]
+raw = true
+description = "Reconcile the two existing Keycloak realms without resetting credentials"
+run = "sudo python3 scripts/reconcile-oauth.py"
+
+[tasks."verify:e2e"]
+raw = true
+description = "Validate the deployed server end-to-end with real OAuth and safe MCP calls; not a ChatGPT entitlement check"
+run = "sudo /opt/universal-sandbox/maintenance-venv/bin/python scripts/check-mcp-integration.py"

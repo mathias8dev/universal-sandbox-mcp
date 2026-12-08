@@ -8,8 +8,8 @@ HOSTS=('sandbox.example.com','auth-sandbox.example.com','maintenance-sandbox.exa
 
 def test_plan_and_ingress():
     plan=cf.route_plan(*HOSTS,True)
-    assert plan['primary']==[(HOSTS[0],8765),(HOSTS[1],8766)]
-    assert plan['maintenance'][-1]==('*.example.com',8775)
+    assert plan['primary']==[(HOSTS[0],18765),(HOSTS[1],18766)]
+    assert plan['maintenance'][-1]==('*.example.com',18775)
     config=cf.config_for('maintenance',str(uuid.uuid4()),plan['maintenance'])
     assert config['ingress'][-1]=={'service':'http_status:404'}
     assert config['ingress'][-2]['hostname']=='*.example.com'
@@ -26,7 +26,7 @@ def test_list_create_and_reuse(tmp_path,monkeypatch):
     tunnel.cert.touch(); ident=str(uuid.uuid4()); name='test-tunnel'; calls=[]; records=[]
     def fake(*args,**kw):
         calls.append(args)
-        if args[0]=='list': return subprocess.CompletedProcess(args,0,stdout=json.dumps(records))
+        if args[0]=='list': return subprocess.CompletedProcess(args,0,stdout=json.dumps(records or None))
         if args[0]=='create':
             records.append({'id':ident,'name':name,'deleted_at':None}); (tunnel.home/(ident+'.json')).write_text('{}')
         return subprocess.CompletedProcess(args,0)
@@ -54,3 +54,9 @@ def test_unit_never_uses_account_cert():
     assert 'DynamicUser=yes' in unit and 'LoadCredential=tunnel.json:' in unit
     assert 'cert.pem' not in unit
     with pytest.raises(ValueError): cf.unit_for('/tmp/invalid\npath')
+
+
+def test_custom_ports():
+    plan=cf.route_plan(*HOSTS,True,(20001,20002,20003,20004))
+    assert plan['primary'][0][1]==20001 and plan['maintenance'][-1][1]==20003
+    with pytest.raises(ValueError): cf.route_plan(*HOSTS,True,(20001,20002,20001,20004))

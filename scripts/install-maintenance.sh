@@ -4,7 +4,7 @@ set -euo pipefail
 [[ $EUID -eq 0 ]] || { echo 'Run with sudo (host operator only)' >&2; exit 1; }
 ROOT=$(cd "$(dirname "$0")/.." && pwd)
 DEST=/opt/universal-sandbox/control
-MODE=docker; TUNNEL=0; HOST=; AUTH=; ZONE=; CALLBACK=https://chatgpt.com/connector_platform_oauth_redirect
+MODE=docker; TUNNEL=0; MAINT_PORT=18775; MAINT_AUTH_PORT=18776; MAINT_KC_PORT=8786; HOST=; AUTH=; ZONE=; CALLBACK=https://chatgpt.com/connector_platform_oauth_redirect
 while (($#)); do
   case "$1" in
     --stack-mode) MODE=$2; shift 2;;
@@ -13,6 +13,9 @@ while (($#)); do
     --auth-host) AUTH=$2; shift 2;;
     --factory-zone) ZONE=$2; shift 2;;
     --callback) CALLBACK=$2; shift 2;;
+    --maint-port) MAINT_PORT=$2; shift 2;;
+    --auth-port) MAINT_AUTH_PORT=$2; shift 2;;
+    --kc-port) MAINT_KC_PORT=$2; shift 2;;
     *) echo "Unknown argument: $1" >&2; exit 1;;
   esac
 done
@@ -35,12 +38,12 @@ install -m 0600 "$ROOT/.env" "$DEST/.env"
 chown -R root:root "$DEST"; chmod -R go-w "$DEST"; chmod 0600 "$DEST/.env"
 # Ensure generated realm can be read by container's unprivileged user.
 chmod 0644 "$DEST/deploy/realm.generated.json"
-python3 "$DEST/maintenance/setup.py" --root "$DEST" --maintenance-host "$HOST" --auth-host "$AUTH" --factory-zone "$ZONE" --callback "$CALLBACK"
+python3 "$DEST/maintenance/setup.py" --root "$DEST" --maintenance-host "$HOST" --auth-host "$AUTH" --factory-zone "$ZONE" --callback "$CALLBACK" --maint-port "$MAINT_PORT" --auth-port "$MAINT_AUTH_PORT" --kc-port "$MAINT_KC_PORT"
 python3 -m venv /opt/universal-sandbox/maintenance-venv
 /opt/universal-sandbox/maintenance-venv/bin/pip install -r "$DEST/maintenance/requirements.txt"
 install -d -m 0700 /var/lib/universal-sandbox-backups
 install -d -m 0700 -o sandbox-deploy -g sandbox-deploy /var/lib/universal-sandbox-factory
-install -d -m 0755 /etc/universal-sandbox
+install -d -m 0755 /etc/universal-sandbox /opt/universal-sandbox/factory-runtime
 cat > /etc/universal-sandbox/admin.env <<CFG
 STACK_DIR=$DEST
 STACK_MODE=$MODE
@@ -51,7 +54,7 @@ CFG
 chmod 0600 /etc/universal-sandbox/admin.env
 # The factory service does not receive database, owner or bootstrap admin passwords.
 install -m 0600 /dev/null /etc/universal-sandbox/factory.env
-grep -E '^(MAINT_HOST|FACTORY_ZONE|MAINT_ISSUER|MAINT_KC_LOCAL|CHATGPT_CALLBACK|FACTORY_PROVISIONER_SECRET|FACTORY_STATE|FACTORY_MAX_UPLOAD|FACTORY_MAX_EXPANDED|FACTORY_MAX_FILES|FACTORY_MEMORY|FACTORY_CPUS|FACTORY_PIDS)=' "$DEST/.maintenance.env" > /etc/universal-sandbox/factory.env
+grep -E '^(MAINT_HOST|MAINT_PORT|FACTORY_ZONE|MAINT_ISSUER|MAINT_KC_LOCAL|CHATGPT_CALLBACK|FACTORY_PROVISIONER_SECRET|FACTORY_STATE|FACTORY_MAX_UPLOAD|FACTORY_MAX_EXPANDED|FACTORY_MAX_FILES|FACTORY_MEMORY|FACTORY_CPUS|FACTORY_PIDS)=' "$DEST/.maintenance.env" > /etc/universal-sandbox/factory.env
 install -m 0644 "$DEST/maintenance/universal-sandbox-admin.service" /etc/systemd/system/
 install -m 0644 "$DEST/maintenance/universal-sandbox-factory.service" /etc/systemd/system/
 install -m 0644 "$DEST/maintenance/universal-sandbox-watchdog.service" "$DEST/maintenance/universal-sandbox-watchdog.timer" /etc/systemd/system/
@@ -60,5 +63,5 @@ docker compose --env-file "$DEST/.maintenance.env" -f "$DEST/compose.maintenance
 systemctl daemon-reload
 systemctl enable --now universal-sandbox-admin.service universal-sandbox-factory.service
 printf '\nMaintenance endpoint: https://%s/mcp\n' "$HOST"
-printf 'Configure Cloudflare routes: %s -> http://127.0.0.1:8775; %s -> http://127.0.0.1:8776; *.%s -> http://127.0.0.1:8775\n' "$HOST" "$AUTH" "$ZONE"
+printf 'Configure Cloudflare routes: %s -> http://127.0.0.1:%s; %s -> http://127.0.0.1:%s; *.%s -> http://127.0.0.1:%s\n' "$HOST" "$MAINT_PORT" "$AUTH" "$MAINT_AUTH_PORT" "$ZONE" "$MAINT_PORT"
 printf 'See %s/.maintenance.env for owner password and OAuth client secret. Main stack retains the same Compose project name.\n' "$DEST"

@@ -17,6 +17,8 @@ Optional non-interactive environment variables (otherwise prompted):
   SETUP_TUNNEL_WILDCARD=0|1 (explicit opt-in for *.factory-zone, required for automatic child publication)
   SETUP_MAIN_TUNNEL=0|1 (legacy manual mode; 1 requires existing TUNNEL_TOKEN in .env)
   SETUP_WATCHDOG=0|1 (default 1)
+  SETUP_MCP_PORT=18765 SETUP_AUTH_PORT=18766 SETUP_MAINT_PORT=18775
+  SETUP_MAINT_AUTH_PORT=18776 SETUP_MAINT_KC_PORT=8786
 Requires Docker Engine/Compose, Python 3, systemd and an operator with sudo or root.
 Named mode uses browser authorization via cloudflared tunnel login, no pasted token.
 Manual mode retains the external tunnel workflow.
@@ -42,7 +44,7 @@ command -v docker >/dev/null || fail 'Install Docker Engine and Compose v2 first
 command -v systemctl >/dev/null || fail 'A Linux host with systemd is required.'
 if [[ $EUID == 0 ]]; then PRIV=(); else command -v sudo >/dev/null || fail 'sudo is required.'; sudo -v; PRIV=(sudo); fi
 DEST=/opt/universal-sandbox/control
-if "${PRIV[@]}" test -e "$DEST"; then fail "Existing control plane at $DEST; this installer does not overwrite or migrate V3. See README for operator updates."; fi
+if "${PRIV[@]}" test -e "$DEST"; then fail "Existing control plane at $DEST; this installer does not overwrite or migrate V3. Run mise run reconcile after reviewing the sources (see README)."; fi
 ask SETUP_MODE 'Execution mode (docker/gpu/kvm)' docker
 case "$SETUP_MODE" in docker|gpu) ;; kvm) [[ -c /dev/kvm ]] || fail '/dev/kvm is not available.';; *) fail 'Invalid execution mode.';; esac
 SETUP_CALLBACK=${SETUP_CALLBACK:-https://chatgpt.com/connector_platform_oauth_redirect}
@@ -85,6 +87,15 @@ if any(h.startswith('mcp-') and h.endswith('.'+hosts[4]) and '.' not in h[:-len(
 u=urlparse(sys.argv[6])
 if u.scheme!='https' or not u.netloc or u.fragment: sys.exit('Expected an HTTPS OAuth callback without fragment.')
 PY
+SETUP_MCP_PORT=${SETUP_MCP_PORT:-18765}; SETUP_AUTH_PORT=${SETUP_AUTH_PORT:-18766}
+SETUP_MAINT_PORT=${SETUP_MAINT_PORT:-18775}; SETUP_MAINT_AUTH_PORT=${SETUP_MAINT_AUTH_PORT:-18776}; SETUP_MAINT_KC_PORT=${SETUP_MAINT_KC_PORT:-8786}
+if [[ -f .env ]]; then
+  SETUP_MCP_PORT=$(read_env .env MCP_PORT); SETUP_MCP_PORT=${SETUP_MCP_PORT:-8765}
+  SETUP_AUTH_PORT=$(read_env .env AUTH_PORT); SETUP_AUTH_PORT=${SETUP_AUTH_PORT:-8766}
+fi
+port_args=("$SETUP_MCP_PORT" "$SETUP_AUTH_PORT" "$SETUP_MAINT_PORT" "$SETUP_MAINT_AUTH_PORT" "$SETUP_MAINT_KC_PORT")
+if [[ -f .env ]]; then port_args+=(--existing-main); fi
+python3 scripts/check-ports.py "${port_args[@]}"
 if [[ $SETUP_TUNNEL_MODE == named ]]; then
   printf '\nNamed tunnels will publish these hostnames:\n  %s\n  %s\n  %s\n  %s\n' "$MCP_HOST" "$AUTH_HOST" "$SETUP_MAINT_HOST" "$SETUP_MAINT_AUTH_HOST"
   if [[ -t 0 ]]; then
@@ -93,7 +104,7 @@ if [[ $SETUP_TUNNEL_MODE == named ]]; then
   [[ $SETUP_TUNNEL_WILDCARD =~ ^[01]$ ]] || fail 'SETUP_TUNNEL_WILDCARD must be 0 or 1.'
   # Browser authorization runs as the invoking operator, not as the privileged supervisor.
   bash scripts/ensure-cloudflared.sh
-  tunnel_args=(--main "$MCP_HOST" --auth "$AUTH_HOST" --maintenance "$SETUP_MAINT_HOST" --maintenance-auth "$SETUP_MAINT_AUTH_HOST" --zone "$SETUP_FACTORY_ZONE")
+  tunnel_args=(--main "$MCP_HOST" --auth "$AUTH_HOST" --maintenance "$SETUP_MAINT_HOST" --maintenance-auth "$SETUP_MAINT_AUTH_HOST" --zone "$SETUP_FACTORY_ZONE" --ports "$SETUP_MCP_PORT" "$SETUP_AUTH_PORT" "$SETUP_MAINT_PORT" "$SETUP_MAINT_AUTH_PORT")
   if [[ $SETUP_TUNNEL_WILDCARD == 1 ]]; then tunnel_args+=(--wildcard); fi
   python3 scripts/setup-named-tunnels.py --login-only "${tunnel_args[@]}"
 fi
@@ -102,11 +113,13 @@ if [[ $SETUP_MAIN_TUNNEL == 1 ]]; then
 fi
 "${PRIV[@]}" docker compose version
 if [[ ! -f .env ]]; then
-  python3 scripts/setup.py --mcp-host "$MCP_HOST" --auth-host "$AUTH_HOST" --redirect-uri "$SETUP_CALLBACK"
+  python3 scripts/setup.py --mcp-host "$MCP_HOST" --auth-host "$AUTH_HOST" --redirect-uri "$SETUP_CALLBACK" --mcp-port "$SETUP_MCP_PORT" --auth-port "$SETUP_AUTH_PORT"
+else
+  python3 scripts/check-ports.py --persist-main .env "$SETUP_MCP_PORT" "$SETUP_AUTH_PORT"
 fi
 compose=(docker compose --project-directory "$ROOT" --env-file "$ROOT/.env" -f "$ROOT/compose.yml")
 if [[ $SETUP_MODE != docker ]]; then compose+=(-f "$ROOT/compose.$SETUP_MODE.yml"); fi
-installer=(bash "$ROOT/scripts/install-maintenance.sh" --stack-mode "$SETUP_MODE" --maintenance-host "$SETUP_MAINT_HOST" --auth-host "$SETUP_MAINT_AUTH_HOST" --factory-zone "$SETUP_FACTORY_ZONE" --callback "$SETUP_CALLBACK")
+installer=(bash "$ROOT/scripts/install-maintenance.sh" --stack-mode "$SETUP_MODE" --maintenance-host "$SETUP_MAINT_HOST" --auth-host "$SETUP_MAINT_AUTH_HOST" --factory-zone "$SETUP_FACTORY_ZONE" --callback "$SETUP_CALLBACK" --maint-port "$SETUP_MAINT_PORT" --auth-port "$SETUP_MAINT_AUTH_PORT" --kc-port "$SETUP_MAINT_KC_PORT")
 if [[ $SETUP_MAIN_TUNNEL == 1 ]]; then compose+=(--profile tunnel); installer+=(--main-tunnel); fi
 printf '\n[1/3] Starting primary stack (%s)...\n' "$SETUP_MODE"
 "${PRIV[@]}" "${compose[@]}" up -d --build
@@ -116,7 +129,7 @@ printf '\n[3/3] Checking local maintenance readiness...\n'
 # Keycloak imports and service startup can take time. Fail visibly if not ready.
 ready=0
 for attempt in {1..20}; do
-  if "${PRIV[@]}" python3 "$ROOT/scripts/check-maintenance.py"; then ready=1; break; fi
+  if "${PRIV[@]}" python3 "$ROOT/scripts/reconcile-oauth.py" && "${PRIV[@]}" python3 "$ROOT/scripts/check-maintenance.py"; then ready=1; break; fi
   if [[ $attempt != 20 ]]; then sleep 10; fi
 done
 [[ $ready == 1 ]] || fail 'Local check did not pass; installation is retained. Inspect maintenance logs and README, then rerun the check. Do not delete volumes.'
@@ -127,8 +140,8 @@ if [[ $SETUP_TUNNEL_MODE == named ]]; then
   if [[ $SETUP_TUNNEL_WILDCARD == 0 ]]; then printf 'Wildcard not enabled. Child MCP hostnames require individual DNS routes or explicit wildcard setup.\n'; fi
 else
   printf '\nLocal setup complete. External Cloudflare configuration still required if not already configured:\n' 
-printf 'Main host-managed tunnel: %s -> http://127.0.0.1:8765; %s -> http://127.0.0.1:8766\n' "$MCP_HOST" "$AUTH_HOST"
-printf 'Independent maintenance tunnel: %s -> http://127.0.0.1:8775; %s -> http://127.0.0.1:8776; *.%s -> http://127.0.0.1:8775\n' "$SETUP_MAINT_HOST" "$SETUP_MAINT_AUTH_HOST" "$SETUP_FACTORY_ZONE"
+printf 'Main host-managed tunnel: %s -> http://127.0.0.1:%s; %s -> http://127.0.0.1:%s\n' "$MCP_HOST" "$SETUP_MCP_PORT" "$AUTH_HOST" "$SETUP_AUTH_PORT"
+printf 'Independent maintenance tunnel: %s -> http://127.0.0.1:%s; %s -> http://127.0.0.1:%s; *.%s -> http://127.0.0.1:%s\n' "$SETUP_MAINT_HOST" "$SETUP_MAINT_PORT" "$SETUP_MAINT_AUTH_HOST" "$SETUP_MAINT_AUTH_PORT" "$SETUP_FACTORY_ZONE" "$SETUP_MAINT_PORT"
 printf 'After configuring public routes: sudo python3 scripts/check-maintenance.py --public\n'
 fi
 printf 'Primary MCP: https://%s/mcp\nMaintenance MCP: https://%s/mcp\n' "$MCP_HOST" "$SETUP_MAINT_HOST"

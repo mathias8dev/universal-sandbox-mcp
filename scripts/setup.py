@@ -15,15 +15,18 @@ def main():
     p=argparse.ArgumentParser(description=__doc__)
     p.add_argument('--mcp-host',required=True,type=host)
     p.add_argument('--auth-host',required=True,type=host)
+    p.add_argument('--mcp-port',type=int,default=18765)
+    p.add_argument('--auth-port',type=int,default=18766)
     p.add_argument('--redirect-uri',default='https://chatgpt.com/connector_platform_oauth_redirect')
     args=p.parse_args()
+    if any(not 1024 <= p <= 65535 for p in (args.mcp_port,args.auth_port)) or args.mcp_port==args.auth_port: p.error('Choose distinct unprivileged ports')
     redirect=urlparse(args.redirect_uri)
     if args.mcp_host==args.auth_host or redirect.scheme!='https' or not redirect.netloc or redirect.fragment:
         p.error('Use two distinct hostnames and an exact HTTPS callback URI')
     env=ROOT/'.env'; realm_path=ROOT/'deploy/realm.generated.json'
     if env.exists() or realm_path.exists(): p.error('Configuration already exists; refusing to overwrite credentials.')
     values={
-        'MCP_HOST':args.mcp_host,'AUTH_HOST':args.auth_host,'DB_PASSWORD':secrets.token_urlsafe(32),
+        'MCP_HOST':args.mcp_host,'AUTH_HOST':args.auth_host,'MCP_PORT':str(args.mcp_port),'AUTH_PORT':str(args.auth_port),'DB_PASSWORD':secrets.token_urlsafe(32),
         'ADMIN_PASSWORD':secrets.token_urlsafe(32),'OWNER_PASSWORD':secrets.token_urlsafe(32),
         'OIDC_CLIENT_SECRET':secrets.token_urlsafe(32),'ARTIFACT_SIGNING_KEY':secrets.token_hex(32),
         'TUNNEL_TOKEN':'','RUNNER_TOKEN':secrets.token_urlsafe(32),
@@ -40,7 +43,7 @@ def main():
         'failureFactor':5,'waitIncrementSeconds':60,'maxFailureWaitSeconds':900,
         'accessTokenLifespan':300,'ssoSessionIdleTimeout':1800,'ssoSessionMaxLifespan':86400,
         'offlineSessionIdleTimeout':2592000,'revokeRefreshToken':True,'refreshTokenMaxReuse':1,
-        'users':[{'username':'sandbox-owner','enabled':True,'emailVerified':True,'firstName':'Sandbox','lastName':'Owner',
+        'users':[{'username':'sandbox-owner','realmRoles':['offline_access'],'enabled':True,'emailVerified':True,'firstName':'Sandbox','lastName':'Owner',
                   'email':'sandbox-owner@example.invalid','credentials':[{'type':'password','value':values['OWNER_PASSWORD'],'temporary':False}]}],
         'clients':[{'clientId':'sandbox-chatgpt','name':'Universal Sandbox ChatGPT','enabled':True,
                     'protocol':'openid-connect','publicClient':False,'secret':values['OIDC_CLIENT_SECRET'],
@@ -48,7 +51,8 @@ def main():
                     'directAccessGrantsEnabled':False,'serviceAccountsEnabled':False,'consentRequired':True,
                     'redirectUris':[args.redirect_uri],'webOrigins':[],'attributes':{'pkce.code.challenge.method':'S256'},
                     'defaultClientScopes':['profile','sandbox:execute'],'optionalClientScopes':['offline_access','email'],
-                    'fullScopeAllowed':True,'protocolMappers':[{'name':'owner-username','protocol':'openid-connect','protocolMapper':'oidc-usermodel-property-mapper','config':{'user.attribute':'username','claim.name':'preferred_username','jsonType.label':'String','access.token.claim':'true','id.token.claim':'false','userinfo.token.claim':'false'}}]}],
+                    'fullScopeAllowed':True,'protocolMappers':[{'name':'owner-username','protocol':'openid-connect','protocolMapper':'oidc-usermodel-property-mapper','config':{'user.attribute':'username','claim.name':'preferred_username','jsonType.label':'String','access.token.claim':'true','id.token.claim':'false','userinfo.token.claim':'false'}},{'name':'usm-subject','protocol':'openid-connect','protocolMapper':'oidc-sub-mapper','config':{'access.token.claim':'true','lightweight.claim':'true','introspection.token.claim':'true'}}]}],
+        'scopeMappings':[{'client':'sandbox-chatgpt','roles':['offline_access']},{'clientScope':'offline_access','roles':['offline_access']}],
         'clientScopes':[{'name':'sandbox:execute','description':'Full access to the isolated execution container',
                          'protocol':'openid-connect','attributes':{'include.in.token.scope':'true','display.on.consent.screen':'true'},
                          'protocolMappers':[{'name':'sandbox-audience','protocol':'openid-connect','protocolMapper':'oidc-audience-mapper',

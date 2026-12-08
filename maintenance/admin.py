@@ -14,6 +14,10 @@ def valid_name(name):
 class Admin:
     def __init__(self,stack,mode,backups):
         self.stack=Path(stack).resolve(); self.mode=mode; self.backups=Path(backups); self.backups.mkdir(parents=True,exist_ok=True,mode=0o700); self.lock=RLock(); self.failures={}; self.last_restart={}
+        envfile=self.stack/'.env'
+        settings=dict(line.split('=',1) for line in envfile.read_text().splitlines() if '=' in line and not line.startswith('#')) if envfile.is_file() else {}
+        self.mcp_port=int(settings.get('MCP_PORT','18765'))
+        if not 1024 <= self.mcp_port <= 65535: raise ValueError('Invalid MCP_PORT')
         if mode not in ('docker','gpu','kvm'): raise ValueError('Invalid STACK_MODE')
         self.base=['docker','compose','--project-directory',str(self.stack),'--env-file',str(self.stack/'.env'),'-f',str(self.stack/'compose.yml')]
         if mode!='docker': self.base+=['-f',str(self.stack/('compose.'+mode+'.yml'))]
@@ -48,7 +52,7 @@ class Admin:
                 s=self.inspect(service)['State']
                 if s['Running'] and s.get('Health',{}).get('Status','healthy')=='healthy':
                     if service=='gateway':
-                        p=self.run(['curl','-fsS','--max-time','5','http://127.0.0.1:8765/health'],check=False,timeout=10)
+                        p=self.run(['curl','-fsS','--max-time','5',f'http://127.0.0.1:{self.mcp_port}/health'],check=False,timeout=10)
                         if p.returncode: time.sleep(2); continue
                     return
             except Exception: pass
@@ -136,7 +140,7 @@ class Admin:
                     state=self.status()['services'][name]
                     if state.get('status')!='running': self.failures[name]=0; continue
                     bad=state.get('health')=='unhealthy'
-                    if name=='gateway': bad=self.run(['curl','-fsS','--max-time','5','http://127.0.0.1:8765/health'],check=False,timeout=10).returncode!=0
+                    if name=='gateway': bad=self.run(['curl','-fsS','--max-time','5',f'http://127.0.0.1:{self.mcp_port}/health'],check=False,timeout=10).returncode!=0
                     self.failures[name]=self.failures.get(name,0)+1 if bad else 0
                     if self.failures[name]>=3 and time.monotonic()-self.last_restart.get(name,-10000)>600:
                         self.last_restart[name]=time.monotonic(); self.failures[name]=0

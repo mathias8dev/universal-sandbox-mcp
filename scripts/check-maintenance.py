@@ -4,7 +4,7 @@ import argparse, base64, json, os, subprocess, sys, urllib.parse, urllib.request
 from pathlib import Path
 
 def call(url,data=None,headers=None):
-    req=urllib.request.Request(url,data=data,headers=headers or {})
+    req=urllib.request.Request(url,data=data,headers={'User-Agent':'Universal-Sandbox-Check/3.3',**(headers or {})})
     with urllib.request.urlopen(req,timeout=12) as r: return json.load(r)
 
 def main():
@@ -12,13 +12,16 @@ def main():
     root=Path('/opt/universal-sandbox/control'); cfg=dict(line.split('=',1) for line in (root/'.maintenance.env').read_text().splitlines() if '=' in line and not line.startswith('#'))
     for unit in ('universal-sandbox-admin','universal-sandbox-factory'):
         subprocess.run(['systemctl','is-active','--quiet',unit],check=True); print(unit+': active')
-    print('Local gateway:',call('http://127.0.0.1:8775/health'))
+    print('Local gateway:',call('http://127.0.0.1:'+str(int(cfg.get('MAINT_PORT','18775')))+'/health'))
     kc=cfg['MAINT_KC_LOCAL']; token=call(kc+'/realms/maintenance/protocol/openid-connect/token',urllib.parse.urlencode({'grant_type':'client_credentials','client_id':'factory-provisioner','client_secret':cfg['FACTORY_PROVISIONER_SECRET']}).encode())['access_token']
     # Token directly received from local Keycloak; inspect role claim as diagnostic only.
     raw=token.split('.')[1]; roles=json.loads(base64.urlsafe_b64decode(raw+'='*(-len(raw)%4))).get('resource_access',{}).get('realm-management',{}).get('roles',[])
     if 'manage-clients' not in roles: raise RuntimeError('Missing realm-management/manage-clients on factory-provisioner service account. See README.')
     call(kc+'/admin/realms/maintenance/clients?clientId=maintenance-chatgpt',headers={'Authorization':'Bearer '+token}); print('Keycloak client provisioning credentials: OK')
-    subprocess.run(['runuser','-u','sandbox-deploy','--','env','HOME=/home/sandbox-deploy','XDG_RUNTIME_DIR=/run/universal-sandbox-factory','podman','--cgroup-manager=cgroupfs','info','--format','{{.Host.Security.Rootless}}'],check=True); print('Rootless Podman info: OK (expected true above)')
+    result=subprocess.run(['runuser','-u','sandbox-deploy','--','env','HOME=/home/sandbox-deploy','XDG_RUNTIME_DIR=/run/universal-sandbox-factory','podman','--cgroup-manager=cgroupfs','info','--format','{{.Host.Security.Rootless}}'],check=True,cwd='/opt/universal-sandbox/factory-runtime',capture_output=True,text=True)
+    if result.stdout.strip()!='true': raise RuntimeError('Podman is not rootless: '+result.stdout.strip())
+    if result.stderr: print(result.stderr.strip(),file=sys.stderr)
+    print('Rootless Podman info: OK')
     if a.public:
         base='https://'+cfg['MAINT_HOST']; md=call(base+'/.well-known/oauth-protected-resource/mcp'); assert md['resource']==base+'/mcp'
         try: call(base+'/mcp',b'{}',{'Content-Type':'application/json'})

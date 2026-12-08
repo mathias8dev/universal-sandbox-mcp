@@ -93,6 +93,7 @@ class Keycloak:
     def provision(self,name,resource):
         """Dedicated realm service account; only client management permissions, no master admin."""
         cid='factory-'+slug(name)
+        subject={'name':'usm-subject','protocol':'openid-connect','protocolMapper':'oidc-sub-mapper','config':{'access.token.claim':'true','lightweight.claim':'true','introspection.token.claim':'true'}}
         with httpx.Client(timeout=20,trust_env=False) as c:
             r=c.post(f'{self.base}/realms/{self.realm}/protocol/openid-connect/token',data={'grant_type':'client_credentials','client_id':'factory-provisioner','client_secret':self.secret}); r.raise_for_status()
             headers={'Authorization':'Bearer '+r.json()['access_token']}
@@ -102,9 +103,24 @@ class Keycloak:
             marker='Managed by Universal Sandbox Factory: '+resource
             if not found:
                 secret=secrets.token_urlsafe(32)
-                r=c.post(root,headers=headers,json={'clientId':cid,'description':marker,'enabled':True,'protocol':'openid-connect','publicClient':False,'secret':secret,'clientAuthenticatorType':'client-secret','standardFlowEnabled':True,'directAccessGrantsEnabled':False,'implicitFlowEnabled':False,'serviceAccountsEnabled':False,'consentRequired':True,'redirectUris':[self.callback],'webOrigins':[],'attributes':{'pkce.code.challenge.method':'S256'},'defaultClientScopes':['profile','factory:use'],'optionalClientScopes':['offline_access'],'protocolMappers':[{'name':'factory-resource','protocol':'openid-connect','protocolMapper':'oidc-audience-mapper','config':{'included.custom.audience':resource,'access.token.claim':'true','id.token.claim':'false'}},{'name':'owner-username','protocol':'openid-connect','protocolMapper':'oidc-usermodel-property-mapper','config':{'user.attribute':'username','claim.name':'preferred_username','jsonType.label':'String','access.token.claim':'true','id.token.claim':'false'}}]}); r.raise_for_status()
+                r=c.post(root,headers=headers,json={'clientId':cid,'description':marker,'enabled':True,'protocol':'openid-connect','publicClient':False,'secret':secret,'clientAuthenticatorType':'client-secret','standardFlowEnabled':True,'directAccessGrantsEnabled':False,'implicitFlowEnabled':False,'serviceAccountsEnabled':False,'consentRequired':True,'redirectUris':[self.callback],'webOrigins':[],'attributes':{'pkce.code.challenge.method':'S256'},'defaultClientScopes':['profile','factory:use'],'optionalClientScopes':['offline_access'],'protocolMappers':[{'name':'factory-resource','protocol':'openid-connect','protocolMapper':'oidc-audience-mapper','config':{'included.custom.audience':resource,'access.token.claim':'true','id.token.claim':'false'}},{'name':'owner-username','protocol':'openid-connect','protocolMapper':'oidc-usermodel-property-mapper','config':{'user.attribute':'username','claim.name':'preferred_username','jsonType.label':'String','access.token.claim':'true','id.token.claim':'false'}},subject]}); r.raise_for_status()
                 return {'client_id':cid,'client_secret':secret}
             if len(found)!=1 or found[0].get('description')!=marker: raise RuntimeError('OAuth client name collision; operator must inspect Keycloak')
+            endpoint=root+'/'+found[0]['id']+'/protocol-mappers/models'
+            def lookup():
+                response=c.get(endpoint,headers=headers); response.raise_for_status()
+                matches=[m for m in response.json() if m.get('name')==subject['name']]
+                if len(matches)>1 or (matches and (matches[0].get('protocolMapper')!=subject['protocolMapper'] or matches[0].get('protocol')!=subject['protocol'])):
+                    raise RuntimeError('Dedicated Subject mapper collision; operator must inspect Keycloak')
+                return matches[0] if matches else None
+            def correct(m):
+                return m is not None and all(m.get('config',{}).get(k)==v for k,v in subject['config'].items())
+            mapper=lookup()
+            if mapper is None:
+                c.post(endpoint,headers=headers,json=subject).raise_for_status()
+            elif not correct(mapper):
+                c.put(endpoint+'/'+mapper['id'],headers=headers,json={**mapper,'config':{**mapper.get('config',{}),**subject['config']}}).raise_for_status()
+            if not correct(lookup()): raise RuntimeError('Dedicated Subject mapper not persisted')
             r=c.get(root+'/'+found[0]['id']+'/client-secret',headers=headers); r.raise_for_status()
             return {'client_id':cid,'client_secret':r.json()['value']}
 

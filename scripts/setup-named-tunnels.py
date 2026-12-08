@@ -13,14 +13,15 @@ def hostname(value):
         raise ValueError(f'Invalid DNS name: {value}')
     return value
 
-def route_plan(main,auth,maintenance,maintenance_auth,zone,wildcard):
+def route_plan(main,auth,maintenance,maintenance_auth,zone,wildcard,ports=(18765,18766,18775,18776)):
+    if len(ports)!=4 or len(set(ports))!=4 or any(not 1024<=p<=65535 for p in ports): raise ValueError("Invalid or conflicting tunnel ports")
     names=[hostname(h) for h in (main,auth,maintenance,maintenance_auth,zone)]
     if len(set(names[:4]))!=4: raise ValueError('Use distinct service hostnames')
     if any(not h.endswith('.'+zone) for h in names[:4]):
         raise ValueError('Automatic mode requires all four hostnames in the same Cloudflare DNS zone; otherwise use manual mode.')
     if any(h.startswith('mcp-') for h in names[:4]): raise ValueError('The mcp- prefix is reserved for children')
-    plan={'primary':[(main,8765),(auth,8766)],'maintenance':[(maintenance,8775),(maintenance_auth,8776)]}
-    if wildcard: plan['maintenance'].append(('*.'+zone,8775))
+    plan={'primary':[(main,ports[0]),(auth,ports[1])],'maintenance':[(maintenance,ports[2]),(maintenance_auth,ports[3])]}
+    if wildcard: plan['maintenance'].append(('*.'+zone,ports[2]))
     return plan
 
 def run(cmd, **kwargs):
@@ -40,6 +41,8 @@ class Cloudflare:
     def tunnel(self,name):
         def lookup():
             records=json.loads(self.call('list','--name',name,'--output','json',capture_output=True).stdout)
+            if records is None: records=[]
+            if not isinstance(records,list): raise RuntimeError('Unexpected cloudflared tunnel list JSON')
             return [r for r in records if r.get('name')==name and r.get('deleted_at') in (None,'','0001-01-01T00:00:00Z',False)]
         records=lookup()
         if not records:
@@ -87,27 +90,45 @@ def install_services(binary,configs):
     with tempfile.TemporaryDirectory(prefix='sandbox-tunnels-') as tmp:
         root=Path(tmp)
         unit=root/'unit'; unit.write_text(unit_for(binary))
-        run(sudo+['install','-m','0644',unit,UNIT])
+        def unchanged(source,target):
+            return subprocess.run(sudo+['cmp','-s',str(source),str(target)]).returncode==0
+        unit_changed=not unchanged(unit,UNIT)
+        if unit_changed: run(sudo+['install','-m','0644',unit,UNIT])
+        changed={}
         for role,(ident,secret,routes) in configs.items():
             # JSON is a valid YAML representation; no hand-interpolated hostnames.
             config=root/(role+'.yml'); config.write_text(json.dumps(config_for(role,ident,routes),indent=2)+'\n')
-            run(sudo+['install','-m','0600',secret,CONFIG/(role+'.credentials.json')])
-            run(sudo+['install','-m','0644',config,CONFIG/(role+'.yml')])
+            secret_dest=CONFIG/(role+'.credentials.json'); config_dest=CONFIG/(role+'.yml')
+            secret_changed=not unchanged(secret,secret_dest); config_changed=not unchanged(config,config_dest)
+            changed[role]=unit_changed or secret_changed or config_changed
+            if secret_changed: run(sudo+['install','-m','0600',secret,secret_dest])
+            if config_changed: run(sudo+['install','-m','0644',config,config_dest])
     run(sudo+['systemctl','daemon-reload'])
     for role in configs:
         service=f'universal-sandbox-tunnel@{role}.service'
-        run(sudo+['systemctl','enable',service]); run(sudo+['systemctl','restart',service]); run(sudo+['systemctl','is-active','--quiet',service])
+        run(sudo+['systemctl','enable',service])
+        if changed[role]: run(sudo+['systemctl','restart',service])
+        else: run(sudo+['systemctl','start',service])
+        run(sudo+['systemctl','is-active','--quiet',service])
 
 def check_public(main,maintenance,auth,maintenance_auth,wildcard_zone=None):
+    def request(url,data=None):
+        return urllib.request.urlopen(urllib.request.Request(url,data=data,headers={'User-Agent':'Universal-Sandbox-Check/3.3','Content-Type':'application/json'}),timeout=10)
+    def failure(e):
+        body=e.read(1024).decode(errors='replace')
+        hint='; Cloudflare 1010: create a hostname-scoped Configuration Rule for Browser Integrity Check Off (see README)' if e.code==403 and '1010' in body else ''
+        raise RuntimeError(f'{e.url}: HTTP {e.code}{hint}; {body[:200]}') from e
     def read(url):
-        with urllib.request.urlopen(url,timeout=10) as r: return json.load(r)
+        try:
+            with request(url) as r: return json.load(r)
+        except urllib.error.HTTPError as e: failure(e)
     for host in (main,maintenance):
         base='https://'+host
         doc=read(base+'/.well-known/oauth-protected-resource/mcp')
         if doc.get('resource')!=base+'/mcp': raise RuntimeError('Wrong public MCP metadata at '+host)
-        try: urllib.request.urlopen(urllib.request.Request(base+'/mcp',data=b'{}',headers={'Content-Type':'application/json'}),timeout=10).close()
+        try: request(base+'/mcp',b'{}').close()
         except urllib.error.HTTPError as e:
-            if e.code!=401: raise
+            if e.code!=401: failure(e)
         else: raise RuntimeError('Expected OAuth challenge at '+host)
     for host,realm in ((auth,'sandbox'),(maintenance_auth,'maintenance')):
         issuer=f'https://{host}/realms/{realm}'
@@ -115,21 +136,21 @@ def check_public(main,maintenance,auth,maintenance_auth,wildcard_zone=None):
     if wildcard_zone:
         # Unknown child must not become an unauthenticated service. This does not deploy a child.
         url=f'https://mcp-probe-{uuid.uuid4().hex[:12]}.{wildcard_zone}/mcp'
-        try: urllib.request.urlopen(url,timeout=10).close()
+        try: request(url).close()
         except urllib.error.HTTPError as e:
-            if e.code!=404: raise
+            if e.code!=404: failure(e)
         else: raise RuntimeError('Expected unknown child to return 404')
 
 def main():
     p=argparse.ArgumentParser(description=__doc__)
-    p.add_argument('--login-only',action='store_true'); p.add_argument('--main'); p.add_argument('--auth'); p.add_argument('--maintenance'); p.add_argument('--maintenance-auth'); p.add_argument('--zone'); p.add_argument('--wildcard',action='store_true'); a=p.parse_args()
+    p.add_argument('--login-only',action='store_true'); p.add_argument('--main'); p.add_argument('--auth'); p.add_argument('--maintenance'); p.add_argument('--maintenance-auth'); p.add_argument('--zone'); p.add_argument('--wildcard',action='store_true'); p.add_argument('--ports',type=int,nargs=4,default=(18765,18766,18775,18776)); a=p.parse_args()
     binary=shutil.which('cloudflared')
     if not binary: raise RuntimeError('cloudflared is required on the host. See the official package instructions in README.')
     cf=Cloudflare(str(Path(binary).resolve()))
     fields=(a.main,a.auth,a.maintenance,a.maintenance_auth,a.zone)
     if not a.login_only or any(fields):
         if not all(fields): p.error('All four hostnames and --zone required')
-        plan=route_plan(*fields,a.wildcard)
+        plan=route_plan(*fields,a.wildcard,a.ports)
     cf.login()
     if a.login_only: return
     stem='universal-sandbox-'+hashlib.sha256(a.main.encode()).hexdigest()[:12]

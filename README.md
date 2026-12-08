@@ -1,4 +1,58 @@
-# Universal Sandbox MCP V3 — Maintenance et MCP Factory
+# Universal Sandbox MCP — V3.3 (réconciliation)
+
+**Installation neuve :** `mise run setup` depuis une copie relue du projet, en tant qu'opérateur local normal. **Installation V3.2 déjà déployée :** appliquer le patch fourni, puis `mise run reconcile` (ne pas relancer le setup complet). Le patch et la réconciliation couvrent les défauts rencontrés lors du déploiement réel : conflits de ports, permission `.env`, rôles du provisioner, répertoire Podman, JSON `null` Cloudflare, diagnostic 1010 et accès OAuth hors session.
+
+## Mise à jour d'une installation existante
+
+1. Sauvegarder/committer les sources suivies par Git sans les secrets. Arrêter les opérations de maintenance en cours. Relire le patch local fourni. Ne pas exécuter un patch de contrôle issu du sandbox sans revue de l'opérateur.
+2. Dans le checkout d'origine, appliquer les fichiers du patch avec `apply.sh` (voir `README-PATCH.md` de l'archive). Le script sauvegarde les sources remplacées ; par défaut il refuse les modifications locales inconnues. `--sources-only` applique uniquement les fichiers. Par défaut, il enchaîne avec la migration locale ci-dessous.
+3. Pour rejouer la migration :
+
+```bash
+mise run reconcile
+# équivalent, depuis le checkout relu :
+sudo python3 scripts/reconcile-install.py
+```
+
+La migration détecte les ports loopback des conteneurs en service et de la Factory, conserve les secrets, les domaines, les callbacks, les volumes, la VM et les tunnels existants. Elle ajoute les ports dans les fichiers `.env`, `.maintenance.env` et la configuration installée. Les modèles de realms générés sont mis à jour en conservant leurs placeholders et autres propriétés. Le script `reconcile-oauth.py` applique les rôles et scopes manquants aux deux realms **déjà importés**, avec `kcadm.sh` et analyse JSON sur l'hôte (pas de `awk` dans Keycloak). Il corrige également les rôles, scope et mapper JWT du compte `factory-provisioner`. L'opérateur peut rejouer cette partie via `mise run reconcile:oauth`. Les services Admin et Factory sont redémarrés ; les jobs de maintenance peuvent être interrompus. Aucun redémarrage de la VM, du gateway principal, des bases ou des tunnels n'est prévu. Ne lancer la migration que quand les conteneurs Keycloak et les services existants sont opérationnels.
+
+Une sauvegarde privée de la configuration précédente est placée dans `/var/lib/universal-sandbox-backups/v3.3-*` (mode 0700, contient des secrets : ne pas partager). Ce n'est pas une sauvegarde transactionnelle des bases ou de la VM. Si une étape échoue, les volumes sont conservés ; corriger le problème puis relancer `mise run reconcile`. La migration s'arrête si les secrets principaux ou les ports configurés et les ports actifs divergent. Elle ne modifie pas les overrides systemd existants : le précédent override de `WorkingDirectory`/`PYTHONPATH` est compatible. Vérifier tout override additionnel.
+
+Après migration, `mise run maintenance-check` vérifie la maintenance locale et publique. `mise run setup:tunnel` reste disponible si la configuration DNS ou tunnel doit être reprise. La configuration nommée est comparée aux fichiers installés avant tout redémarrage des connecteurs inchangés. Pour la connexion ChatGPT, utiliser les mêmes Client ID, secrets et comptes propriétaires, puis demander une nouvelle autorisation OAuth. Le rôle `offline_access` autorise des jetons hors session : ceux-ci sont révocables via Keycloak, restent limités au propriétaire/client et ne doivent pas être transmis dans un chat. Vérifier la connexion réelle et `tools/list` pour chaque MCP ; le diagnostic local ne valide pas à lui seul le flux authorization-code complet.
+
+### Ports configurables
+
+| Service | Variable setup (installation neuve) | Variable persistée | Défaut |
+|---|---|---|---:|
+| Gateway principal | `SETUP_MCP_PORT` | `MCP_PORT` | 18765 |
+| Proxy OAuth principal | `SETUP_AUTH_PORT` | `AUTH_PORT` | 18766 |
+| Factory / maintenance | `SETUP_MAINT_PORT` | `MAINT_PORT` | 18775 |
+| Proxy OAuth maintenance | `SETUP_MAINT_AUTH_PORT` | `MAINT_AUTH_PORT` | 18776 |
+| Keycloak maintenance local | `SETUP_MAINT_KC_PORT` | `MAINT_KC_PORT` | 8786 |
+
+Le setup vérifie que les ports sont distincts et disponibles avant de créer une nouvelle installation. Pour une nouvelle installation, par exemple : `SETUP_MCP_PORT=28765 SETUP_AUTH_PORT=28766 mise run setup`. En migration V3.2 les ports actifs sont détectés et conservés ; ne pas changer les ports d'une installation active uniquement dans un fichier. Le changement de port après installation exige une opération planifiée sur Compose, systemd et les tunnels. Le mode, les noms de domaine et les callbacks demeurent configurables ; aucun domaine client n'est imposé dans les sources.
+
+### Cloudflare : règle de compatibilité API (configuration externe)
+
+`HTTP 403` avec `error code: 1010` signale généralement un refus Browser Integrity Check. Dans le Dashboard de la zone : **Rules → Configuration Rules → Create rule**. Pour une zone `example.com` et un hostname principal `sandbox.example.com`, utiliser une expression de ce type, en remplaçant les noms par ceux de votre installation :
+
+```text
+(http.host in {"sandbox.example.com" "auth-sandbox.example.com" "maintenance-sandbox.example.com" "auth-maintenance-sandbox.example.com"}) or (starts_with(http.host, "mcp-") and ends_with(http.host, ".example.com"))
+```
+
+Paramètre : **Browser Integrity Check → Off** uniquement pour ces hostnames. Conserver OAuth et les autres protections. Ne pas utiliser une règle Redirect. Cette règle est appliquée dans Cloudflare par l'opérateur, pas via le certificat Named Tunnel : aucun token d'administration Cloudflare n'est confié au MCP. Pour retrouver les quatre hostnames, consulter `.env` et `.maintenance.env` localement, sans afficher leurs secrets. Le script indique maintenant l'URL en erreur, le code 1010 et cette procédure. Un `530/1033` transitoire après démarrage peut se résoudre après reconnexion des tunnels.
+
+Documentation : [Keycloak — offline access](https://www.keycloak.org/docs/latest/server_admin/#_offline-access), [Keycloak Admin REST API](https://www.keycloak.org/docs-api/latest/rest-api/), [Cloudflare error 1010](https://developers.cloudflare.com/support/troubleshooting/http-status-codes/cloudflare-1xxx-errors/error-1010/).
+
+### Validation et périmètre de la reproductibilité
+
+Les tests automatisés couvrent la génération de configuration, le setup simulé, la réconciliation des rôles et templates (idempotence avec API simulée), le refus d'un port occupé, les retours JSON `null` et les options de routage. Le transport MCP, les services Docker/Keycloak/Podman et le login OAuth réels restent à valider sur l'hôte cible. Les images et dépendances amont ne sont pas toutes verrouillées par digest/version exacte : reproductibilité de configuration et migration, pas un build binaire bit à bit. Aucun plafond de ressources ni nouvelle permission sur l'hôte n'est introduit par ce correctif. Les plafonds et règles d'isolation de la V3.2 restent en place. 
+
+---
+
+## Documentation générale V3 (conservée et actualisée)
+
+### Architecture et utilisation
 
 Cette version conserve les 25 outils et modes Docker / GPU / KVM de la V2 (voir `README-v2.md`) et ajoute un **second MCP indépendant** capable d'administrer la stack principale et de construire, tester, publier et redéployer des MCP enfants. La V3 contient 16 outils de maintenance/fabrique en plus des 25 de la V2. Les endpoints enfants sont stables et protégés par OAuth.
 
@@ -25,7 +79,7 @@ La fabrique n'exécute pas de commandes root sur l'hôte et ne monte ni le socke
 
 ## 1. Prérequis et installation
 
-Linux avec systemd, Docker Engine + Compose v2 (>=2.24.4 pour KVM), Python 3, Podman rootless, user namespaces, `uidmap`, `slirp4netns`, `fuse-overlayfs`, cgroups v2, accès Internet. `cloudflared` sur l'hôte, ou profil tunnel dédié. Pour KVM, `/dev/kvm` côté hôte. Les ports loopback 8775, 8776, 8786 doivent être disponibles.
+Linux avec systemd, Docker Engine + Compose v2 (>=2.24.4 pour KVM), Python 3, Podman rootless, user namespaces, `uidmap`, `slirp4netns`, `fuse-overlayfs`, cgroups v2, accès Internet. `cloudflared` sur l'hôte, ou profil tunnel dédié. Pour KVM, `/dev/kvm` côté hôte. Les ports loopback configurés doivent être disponibles (voir les variables V3.3 ci-dessus).
 
 **Migration V2** : extraire dans un nouveau dossier, y recopier `.env` et `deploy/realm.generated.json` de la V2 (ne pas les envoyer à ChatGPT). Ne pas supprimer les volumes existants ; le nom de projet Compose `universal-sandbox` ne change pas. Si première installation, lancer `python3 scripts/setup.py --mcp-host sandbox.example.com --auth-host auth-sandbox.example.com` et déployer la stack principale (voir `README-v2.md`).
 
@@ -41,7 +95,7 @@ sudo bash scripts/install-maintenance.sh \
 
 Remplacer `example.com` par votre zone DNS Cloudflare. `--stack-mode docker|gpu|kvm` doit correspondre au mode principal déjà déployé. Ajouter `--main-tunnel` si le tunnel V2 est géré via le profil Compose `tunnel`. `--callback` permet d'utiliser l'URI OAuth exacte affichée dans ChatGPT. Le script crée un compte `sandbox-deploy` sans sudo/groupe Docker, copie **le checkout approuvé** dans `/opt/universal-sandbox/control`, installe les deux services systemd et démarre la stack d'identité indépendante. Il n'écrase pas une installation de contrôle existante. En cas d'échec partiel d'installation, inspecter les services et `/opt/universal-sandbox/control` avant de reprendre manuellement ; ne pas effacer de volumes contenant des données.
 
-### Installation unifiée avec mise (V3.2 — Named Tunnel)
+### Installation unifiée avec mise (Named Tunnel)
 
 Prérequis : Linux avec systemd, Docker Engine et Compose v2, Python 3, mise, un compte opérateur avec sudo et un domaine dont la zone DNS est gérée par Cloudflare. Lancez comme **votre utilisateur normal**, pas `sudo mise`, depuis le checkout relu :
 
@@ -87,9 +141,9 @@ Créer un tunnel séparé pour éviter qu'une panne du tunnel V2 ne rende la mai
 
 | Hostname public | Service local |
 |---|---|
-| `maintenance.example.com` | `http://127.0.0.1:8775` |
-| `auth-maintenance.example.com` | `http://127.0.0.1:8776` |
-| `*.example.com` | `http://127.0.0.1:8775` |
+| `maintenance.example.com` | `http://127.0.0.1:18775` |
+| `auth-maintenance.example.com` | `http://127.0.0.1:18776` |
+| `*.example.com` | `http://127.0.0.1:18775` |
 
 Le wildcard ne remplace pas les entrées DNS explicites existantes. Utiliser une zone dédiée si vous ne souhaitez pas d'un wildcard sur la zone principale. Les règles exactes doivent précéder le wildcard, et celui-ci doit disposer d'un certificat HTTPS valide. Créer le CNAME proxifié `*` vers `<ID-TUNNEL>.cfargotunnel.com` s'il n'est pas créé automatiquement. Les noms enfants sont de premier niveau (`mcp-foo.example.com`), ce qui évite les certificats imbriqués du type `*.apps.example.com`. L'origine doit conserver le Host public, et les routes `/mcp` ne doivent pas être mises en cache. Ne pas mettre Cloudflare Access interactif devant ces routes OAuth MCP.
 
@@ -116,7 +170,7 @@ sudo systemctl status universal-sandbox-admin universal-sandbox-factory
 sudo journalctl -u universal-sandbox-factory -n 100
 ```
 
-Le compte de service Keycloak `factory-provisioner` dans le realm `maintenance` doit avoir `realm-management` → `manage-clients` et `view-clients`. L'import du realm V3 contient ces rôles. Si `check-maintenance.py` indique qu'ils manquent après import, les attribuer au service account dans l'administration Keycloak locale (`127.0.0.1:8786`, SSH tunnel si nécessaire), puis relancer le contrôle. Le compte admin n'est pas publié sur l'URL publique. Ne pas utiliser de compte master-admin dans les enfants.
+Le compte de service Keycloak `factory-provisioner` dans le realm `maintenance` doit avoir `realm-management` → `manage-clients` et `view-clients`. L'import du realm V3 contient ces rôles. Si `check-maintenance.py` indique qu'ils manquent après import, lancer `mise run reconcile:oauth` puis `mise run maintenance-check`. Le script utilise le CLI Keycloak dans son conteneur et ne publie pas l'administration. Le compte admin n'est pas publié sur l'URL publique. Ne pas utiliser de compte master-admin dans les enfants.
 
 ## 4. Construire et publier un nouveau MCP depuis ChatGPT
 
@@ -193,3 +247,11 @@ python -m pytest -q tests
 Au moment de la livraison : **38 tests réussis, 2 ignorés**. Tests unitaires et simulations (moteur V2, archive sécurisée, registre, build/redeploy/rollback via moteur simulé, configuration OAuth, jobs, allowlist). Le sandbox de livraison n'a pas Docker, Podman, QEMU, tmux ou le SDK MCP installé. Pas de validation réelle du build OCI, des conteneurs, du provisionnement Keycloak, du transport Streamable HTTP de bout en bout, de KVM ni du tunnel. Exécuter `scripts/check-maintenance.py`, puis déployer le modèle `maintenance/template` comme test de bout en bout sur l'hôte. Vérifier également l'URL publique avec le véritable client ChatGPT et les droits des outils. Le provisionnement de clients Keycloak est testé au niveau configuration mais dépend de l'import correct des rôles du compte de service ; voir section 3.
 
 Références : https://developers.openai.com/api/docs/guides/custom-mcp-server ; https://developers.openai.com/plugins/build/auth ; https://docs.podman.io/en/latest/markdown/podman-create.1.html
+
+## Validation d’intégration réelle
+
+Voir [README-INTEGRATION.md](README-INTEGRATION.md). `mise run verify:e2e` valide les deux MCP déployés avec de vrais jetons OAuth, les schémas des outils et des appels de test sûrs. La compatibilité et les permissions ChatGPT doivent être vérifiées séparément.
+
+## Audit de la V3.3 et correction du scope Subject
+
+Voir [README-AUDIT.md](README-AUDIT.md) pour les constats et les critères de réception, puis [README-SUBJECT.md](README-SUBJECT.md) pour le correctif qui remplace la dépendance au scope `basic` par un mapper Subject propre à chaque client. Un contrôle HTTP ou un test simulé ne constitue pas une validation complète.

@@ -6,7 +6,8 @@ Wants=network-online.target universal-sandbox-admin.service
 Type=simple
 User=sandbox-deploy
 Group=sandbox-deploy
-WorkingDirectory=/opt/universal-sandbox/control
+WorkingDirectory=/opt/universal-sandbox/factory-runtime
+Environment=PYTHONPATH=/opt/universal-sandbox/control
 EnvironmentFile=/etc/universal-sandbox/factory.env
 Environment=HOME=/home/sandbox-deploy
 Environment=XDG_RUNTIME_DIR=/run/universal-sandbox-factory
@@ -14,7 +15,7 @@ RuntimeDirectory=universal-sandbox-factory
 RuntimeDirectoryMode=0700
 RuntimeDirectoryPreserve=yes
 KillMode=process
-ExecStart=/opt/universal-sandbox/maintenance-venv/bin/uvicorn maintenance.server:app --host 127.0.0.1 --port 8775 --workers 1 --no-access-log
+ExecStart=/opt/universal-sandbox/maintenance-venv/bin/uvicorn maintenance.server:app --host 127.0.0.1 --port ${MAINT_PORT} --workers 1 --no-access-log
 Restart=always
 RestartSec=3
 UMask=0077

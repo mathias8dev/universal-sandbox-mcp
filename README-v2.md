@@ -18,7 +18,7 @@ Runner Docker OU VM KVM           Keycloak (OAuth/OIDC)
  Volumes Docker OU disque système QCOW2 persistant
 ```
 
-Le gateway vérifie la signature, l'issuer, l'audience, le type, l'expiration, le client et le propriétaire des jetons Keycloak. Le runner ne reçoit ni les identifiants OAuth ni le secret de signature des liens d'artefacts. Les appels gateway → runner sont protégés par un jeton interne distinct (`RUNNER_TOKEN`). Le runner, Keycloak et PostgreSQL n'ont pas de port publié sur Internet. Il n'y a pas de montage du socket Docker, ni de mode privilégié, ni de montage de ton dossier personnel. Le gateway écoute également sur le loopback de l'hôte, `127.0.0.1:8765`, et le proxy OAuth sur `127.0.0.1:8766` pour les tunnels existants.
+Le gateway vérifie la signature, l'issuer, l'audience, le type, l'expiration, le client et le propriétaire des jetons Keycloak. Le runner ne reçoit ni les identifiants OAuth ni le secret de signature des liens d'artefacts. Les appels gateway → runner sont protégés par un jeton interne distinct (`RUNNER_TOKEN`). Le runner, Keycloak et PostgreSQL n'ont pas de port publié sur Internet. Il n'y a pas de montage du socket Docker, ni de mode privilégié, ni de montage de ton dossier personnel. Le gateway écoute également sur le loopback de l'hôte, `127.0.0.1:18765`, et le proxy OAuth sur `127.0.0.1:18766` pour les tunnels existants.
 
 ## 1. Prérequis
 
@@ -92,8 +92,8 @@ Dans la configuration de ton tunnel, ajoute deux routes publiques HTTPS :
 
 | Hostname | Service local |
 |---|---|
-| `sandbox.example.com` | `http://127.0.0.1:8765` |
-| `auth-sandbox.example.com` | `http://127.0.0.1:8766` |
+| `sandbox.example.com` | `http://127.0.0.1:18765` |
+| `auth-sandbox.example.com` | `http://127.0.0.1:18766` |
 
 Ces adresses sont valables si cloudflared tourne **sur l'hôte**. S'il tourne dans un autre conteneur, utilise le réseau Docker approprié plutôt que `127.0.0.1`.
 
@@ -257,7 +257,7 @@ Le script vérifie la santé, le refus des appels anonymes, les métadonnées et
 curl --fail -T ./input.bin 'URL_SIGNEE_RENVOYEE_PAR_MCP'
 ```
 
-Les liens sont des capacités d'accès par possession du lien : toute personne qui le détient peut lire ou écrire le fichier concerné jusqu'à l'expiration. Durée par défaut 15 min, réglable de 1 seconde au maximum défini par `MAX_ARTIFACT_TTL` (24 h par défaut, maximum désactivable). Un lien d'upload peut écraser le même fichier durant sa validité. Pour des fichiers volumineux, les limites du proxy Cloudflare et le disque de l'hôte restent applicables ; les transferts directs locaux peuvent utiliser le gateway loopback avec un lien signé (remplacer uniquement l'origine de l'URL par `http://127.0.0.1:8765`). Les logs et fichiers sont complets ; la pagination limite seulement les octets renvoyés dans une réponse MCP, pas la taille des fichiers créés ou téléchargés. Les aperçus d'images peuvent avoir un plafond configurable (`MAX_IMAGE_BYTES`, désactivé par défaut), distinct du transfert d'artefacts.
+Les liens sont des capacités d'accès par possession du lien : toute personne qui le détient peut lire ou écrire le fichier concerné jusqu'à l'expiration. Durée par défaut 15 min, réglable de 1 seconde au maximum défini par `MAX_ARTIFACT_TTL` (24 h par défaut, maximum désactivable). Un lien d'upload peut écraser le même fichier durant sa validité. Pour des fichiers volumineux, les limites du proxy Cloudflare et le disque de l'hôte restent applicables ; les transferts directs locaux peuvent utiliser le gateway loopback avec un lien signé (remplacer uniquement l'origine de l'URL par `http://127.0.0.1:18765`). Les logs et fichiers sont complets ; la pagination limite seulement les octets renvoyés dans une réponse MCP, pas la taille des fichiers créés ou téléchargés. Les aperçus d'images peuvent avoir un plafond configurable (`MAX_IMAGE_BYTES`, désactivé par défaut), distinct du transfert d'artefacts.
 
 ## 6. Persistance et opérations
 

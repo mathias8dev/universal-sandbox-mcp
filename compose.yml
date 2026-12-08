@@ -52,7 +52,7 @@ services:
       RUNNER_TOKEN: ${RUNNER_TOKEN:?run scripts/setup.py or scripts/upgrade.py}
       RUNNER_URL: http://runner:8001
     networks: [control, edge]
-    ports: ['127.0.0.1:8765:8000']
+    ports: ['127.0.0.1:${MCP_PORT:-18765}:8000']
     security_opt: [no-new-privileges:true]
     read_only: true
     tmpfs: [/tmp]
@@ -97,7 +97,7 @@ services:
     volumes:
       - ./deploy/auth-proxy.conf:/etc/nginx/conf.d/default.conf:ro
     networks: [edge]
-    ports: ['127.0.0.1:8766:8080']
+    ports: ['127.0.0.1:${AUTH_PORT:-18766}:8080']
   tunnel:
     image: cloudflare/cloudflared:latest
     profiles: [tunnel]

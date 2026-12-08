@@ -34,14 +34,14 @@ services:
     volumes:
       - ./deploy/maintenance-realm.generated.json:/opt/keycloak/data/import/maintenance-realm.json:ro
     networks: [auth-db, auth-edge]
-    ports: ['127.0.0.1:8786:8080']
+    ports: ['127.0.0.1:${MAINT_KC_PORT:-8786}:8080']
   auth-proxy:
     image: nginx:alpine
     restart: unless-stopped
     depends_on: [keycloak]
     volumes: ['./deploy/maintenance-auth-proxy.conf:/etc/nginx/conf.d/default.conf:ro']
     networks: [auth-edge]
-    ports: ['127.0.0.1:8776:8080']
+    ports: ['127.0.0.1:${MAINT_AUTH_PORT:-18776}:8080']
   tunnel:
     image: cloudflare/cloudflared:latest
     profiles: [tunnel]

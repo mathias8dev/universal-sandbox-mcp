@@ -15,6 +15,10 @@ def test_configuration(tmp_path):
     assert realm['clients'][0]['attributes']['pkce.code.challenge.method']=='S256'
     assert realm['clientScopes'][0]['protocolMappers'][0]['config']['included.custom.audience']=='https://sandbox.example.com/mcp'
     assert realm['users'][0]['credentials'][0]['value']=='${OWNER_PASSWORD}'
+    assert 'offline_access' in realm['users'][0]['realmRoles']
+    assert 'basic' not in realm['clients'][0]['defaultClientScopes']
+    assert [m for m in realm['clients'][0]['protocolMappers'] if m['name']=='usm-subject']==[{'name':'usm-subject','protocol':'openid-connect','protocolMapper':'oidc-sub-mapper','config':{'access.token.claim':'true','lightweight.claim':'true','introspection.token.claim':'true'}}]
+    assert values['MCP_PORT']=='18765'
     assert subprocess.run(args,capture_output=True).returncode!=0
 
 def test_compose_security():

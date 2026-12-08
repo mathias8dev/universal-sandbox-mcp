@@ -41,9 +41,14 @@ def test_maintenance_config(tmp_path):
     assert realm['clients'][0]['protocolMappers'][1]['config']['included.custom.audience']=='https://maint.example.com/mcp'
     assert realm['users'][1]['clientRoles']['realm-management']==['manage-clients','view-clients']
     assert realm['clients'][1]['secret']=='${FACTORY_PROVISIONER_SECRET}'
+    assert 'offline_access' in realm['users'][0]['realmRoles']
+    assert 'roles' in realm['clients'][1]['defaultClientScopes']
+    assert 'basic' not in realm['clients'][0]['defaultClientScopes']
+    assert [m for m in realm['clients'][0]['protocolMappers'] if m['name']=='usm-subject']==[{'name':'usm-subject','protocol':'openid-connect','protocolMapper':'oidc-sub-mapper','config':{'access.token.claim':'true','lightweight.claim':'true','introspection.token.claim':'true'}}]
+    assert config['MAINT_PORT']=='18775'
     with pytest.raises(ValueError): generate(tmp_path,'maint.example.com','auth-maint.example.com','example.com','https://chatgpt.com/callback')
     compose=yaml.safe_load((BASE/'compose.maintenance-auth.yml').read_text()); assert compose['name']!='universal-sandbox'
-    assert compose['services']['keycloak']['ports']==['127.0.0.1:8786:8080']
+    assert compose['services']['keycloak']['ports']==['127.0.0.1:${MAINT_KC_PORT:-8786}:8080']
 
 def mocked_factory(tmp_path,monkeypatch):
     f=Factory(tmp_path/'state','example.com',SimpleNamespace(provision=lambda n,r:{'client_id':'factory-'+n,'client_secret':'test'})); calls=[]
@@ -99,3 +104,54 @@ def test_background_jobs_and_logs(tmp_path):
     assert result['result']=={'ok':True} and result['log']=='worked'
     with pytest.raises(ValueError): j.get('../etc/passwd')
     j.pool.shutdown()
+
+def test_child_oauth_provisioning_direct_subject(monkeypatch):
+    import httpx
+    real_client=httpx.Client
+    seen=[]
+    def handler(req):
+        if req.url.path.endswith('/token'):
+            return httpx.Response(200,json={'access_token':'test-only'})
+        if req.method=='GET' and req.url.path.endswith('/clients'):
+            return httpx.Response(200,json=[])
+        if req.method=='POST' and req.url.path.endswith('/clients'):
+            seen.append(json.loads(req.content))
+            return httpx.Response(201)
+        raise AssertionError('Unexpected mocked API request')
+    monkeypatch.setattr(factory.httpx,'Client',lambda **kw:real_client(transport=httpx.MockTransport(handler),**kw))
+    kc=Keycloak('http://127.0.0.1:8786','maintenance','test-only','https://chatgpt.com/callback')
+    assert kc.provision('demo','https://mcp-demo.example.com/mcp')['client_id']=='factory-demo'
+    assert seen[0]['defaultClientScopes']==['profile','factory:use']
+    assert seen[0]['protocolMappers'][-1]=={'name':'usm-subject','protocol':'openid-connect','protocolMapper':'oidc-sub-mapper','config':{'access.token.claim':'true','lightweight.claim':'true','introspection.token.claim':'true'}}
+    assert seen[0]['optionalClientScopes']==['offline_access']
+    assert seen[0]['attributes']['pkce.code.challenge.method']=='S256'
+
+@pytest.mark.parametrize('existing',[None,{'name':'usm-subject','id':'subject-id','protocol':'openid-connect','protocolMapper':'oidc-sub-mapper','config':{'access.token.claim':'false'}}])
+def test_child_oauth_redeploy_reconciles_subject(monkeypatch,existing):
+    import httpx
+    real_client=httpx.Client
+    resource='https://mcp-demo.example.com/mcp'
+    maps=[] if existing is None else [existing.copy()]
+    writes=[]
+    def handler(req):
+        path=req.url.path
+        if path.endswith('/token'):
+            return httpx.Response(200,json={'access_token':'test-only'})
+        if req.method=='GET' and path.endswith('/clients'):
+            return httpx.Response(200,json=[{'id':'child-id','clientId':'factory-demo','description':'Managed by Universal Sandbox Factory: '+resource}])
+        if path.endswith('/protocol-mappers/models'):
+            if req.method=='GET': return httpx.Response(200,json=maps)
+            if req.method=='POST':
+                maps.append({**json.loads(req.content),'id':'subject-id'}); writes.append('create')
+                return httpx.Response(201)
+        if req.method=='PUT' and path.endswith('/protocol-mappers/models/subject-id'):
+            maps[:]=[json.loads(req.content)]; writes.append('update'); return httpx.Response(204)
+        if req.method=='GET' and path.endswith('/client-secret'):
+            return httpx.Response(200,json={'value':'old-secret'})
+        raise AssertionError('Unexpected mocked API request')
+    monkeypatch.setattr(factory.httpx,'Client',lambda **kw:real_client(transport=httpx.MockTransport(handler),**kw))
+    kc=Keycloak('http://127.0.0.1:8786','maintenance','test-only','https://chatgpt.com/callback')
+    for _ in range(2):
+        assert kc.provision('demo',resource)=={'client_id':'factory-demo','client_secret':'old-secret'}
+    assert writes==['create' if existing is None else 'update']
+    assert maps[0]['config']=={'access.token.claim':'true','lightweight.claim':'true','introspection.token.claim':'true'}
