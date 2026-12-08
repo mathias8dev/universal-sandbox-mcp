@@ -54,10 +54,11 @@ def mocked_factory(tmp_path,monkeypatch):
     f=Factory(tmp_path/'state','example.com',SimpleNamespace(provision=lambda n,r:{'client_id':'factory-'+n,'client_secret':'test'})); calls=[]
     def run(args,log=None,check=True):
         calls.append(args)
+        if args[0]=='--version': return SimpleNamespace(stdout='podman version 5.7.0\n',stderr='',returncode=0)
         if args[0]=='port': return SimpleNamespace(stdout='127.0.0.1:45123\n',stderr='',returncode=0)
         if args[0]=='inspect': return SimpleNamespace(stdout='false\n',stderr='',returncode=0)
         return SimpleNamespace(stdout='',stderr='',returncode=0)
-    monkeypatch.setattr(f,'podman',run); monkeypatch.setattr(f,'public_check',lambda n:{'verified':True}); monkeypatch.setattr(factory,'probe',lambda p,h:{'tools':['ping'],'protocol':'2025-03-26'})
+    monkeypatch.setattr(f,'probe_network',lambda *args,**kwargs:{'loopback_http':True}); monkeypatch.setattr(f,'podman',run); monkeypatch.setattr(f,'public_check',lambda n:{'verified':True}); monkeypatch.setattr(factory,'probe',lambda p,h:{'tools':['ping'],'protocol':'2025-03-26'})
     return f,calls
 
 def test_deploy_redeploy_and_rollback(tmp_path,monkeypatch):
@@ -69,6 +70,8 @@ def test_deploy_redeploy_and_rollback(tmp_path,monkeypatch):
     runs=[c for c in calls if c[0]=='run']; assert len(runs)==2
     for c in runs:
         assert '--privileged' not in c and '--volume' not in c and '127.0.0.1::8000/tcp' in c and '--cap-drop=ALL' in c
+        assert '--network=slirp4netns:allow_host_loopback=false' in c
+    assert not any(c[:2]==['network','create'] for c in calls)
     r=f.rollback('sample'); assert r['active']['revision']==a['active']['revision']
     assert not f.stop('sample')['published'] and f.lookup('sample') is None
     assert f.start('sample')['published']
@@ -78,7 +81,7 @@ def test_failed_candidate_preserves_route(tmp_path,monkeypatch):
     def fail(*a): raise RuntimeError('probe failure')
     monkeypatch.setattr(factory,'probe',fail)
     with pytest.raises(RuntimeError,match='probe failure'): f.deploy('sample',z,8000,log)
-    assert f.lookup('sample')==old['active']; assert calls[-3][0]=='rm' and calls[-2][:2]==['network','rm'] and calls[-1][0]=='rmi'
+    assert f.lookup('sample')==old['active']; assert calls[-2][0]=='rm' and calls[-1][0]=='rmi'
 
 def test_stateful_deployment_mount_is_dedicated(tmp_path,monkeypatch):
     f,calls=mocked_factory(tmp_path,monkeypatch); z=archive(tmp_path/'source.zip'); log=tmp_path/'build.log'

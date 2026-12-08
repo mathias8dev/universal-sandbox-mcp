@@ -1,0 +1,6 @@
+{
+  "version": 1,
+  "timeout_seconds": 120,
+  "external": {},
+  "dependencies": {}
+}

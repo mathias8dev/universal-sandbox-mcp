@@ -13,7 +13,7 @@ m=importlib.util.module_from_spec(SPEC); SPEC.loader.exec_module(m)
 def tools(realm):
     return [{'name':name,'description':'Test tool', 'inputSchema':{'type':'object','properties':{}},'annotations':{'readOnlyHint':name in m.READ[realm]}} for name in sorted(m.READ[realm]|m.WRITE[realm])]
 
-@pytest.mark.parametrize('realm,filename,count',[('sandbox','gateway/app.py',25),('maintenance','maintenance/server.py',16)])
+@pytest.mark.parametrize('realm,filename,count',[('sandbox','gateway/app.py',25),('maintenance','maintenance/server.py',28)])
 def test_source_inventory_and_annotations(realm,filename,count):
     actual={}
     for node in ast.walk(ast.parse((ROOT/filename).read_text())):
@@ -21,7 +21,7 @@ def test_source_inventory_and_annotations(realm,filename,count):
             for dec in node.decorator_list:
                 if isinstance(dec,ast.Call) and ast.unparse(dec.func)=='mcp.tool':
                     ann=next(k.value for k in dec.keywords if k.arg=='annotations')
-                    actual[node.name]=ast.unparse(ann)=='READ'
+                    actual[node.name]=ast.unparse(ann) in ('READ','REGISTRY_READ')
     assert len(actual)==count
     assert {k for k,v in actual.items() if v}==m.READ[realm]
     assert {k for k,v in actual.items() if not v}==m.WRITE[realm]

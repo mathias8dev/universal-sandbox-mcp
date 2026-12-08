@@ -9,6 +9,8 @@ ROOT=Path(__file__).resolve().parents[1]
 def checkout(tmp_path):
     root=tmp_path/'checkout'; scripts=root/'scripts'; scripts.mkdir(parents=True)
     (root/'deploy').mkdir()
+    shutil.copy2(ROOT/'deploy/factory-gpu.json',root/'deploy/factory-gpu.json')
+    (scripts/'setup-factory-gpu.py').write_text('import os\nwith open(os.environ["MOCK_LOG"],"a") as f: f.write("gpu-setup\\n")\n')
     for name in ('setup.py','setup-all.sh','ensure-cloudflared.sh','check-ports.py'):
         shutil.copy2(ROOT/'scripts'/name,scripts/name)
     # Replace the fixed system path ONLY in the test copy, so tests work even on an installed host.
@@ -74,3 +76,13 @@ def test_named_flow_defaults_and_sequence(tmp_path):
     assert '--auth auth-sandbox.example.com --maintenance maintenance-sandbox.example.com --maintenance-auth auth-maintenance-sandbox.example.com --zone example.com --ports 28765 28766 28775 28776 --wildcard' in log
     assert log.index('named --login-only')<log.index('up -d --build')<log.index('named --main')
     assert 'https://maintenance-sandbox.example.com/mcp' in result.stdout
+
+
+def test_shared_gpu_setup_is_independent_of_kvm(tmp_path):
+    root,env=checkout(tmp_path)
+    env['SETUP_FACTORY_GPU']='1'
+    result=run(root,env)
+    assert result.returncode==0,result.stderr
+    log=Path(env['MOCK_LOG']).read_text()
+    assert 'gpu-setup\n' in log
+    assert log.index('check\n')<log.index('gpu-setup\n')<log.index('systemctl enable')

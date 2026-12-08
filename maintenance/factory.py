@@ -4,6 +4,7 @@ import json, os, re, secrets, shutil, stat, subprocess, tempfile, time, zipfile
 from pathlib import Path, PurePosixPath
 from threading import RLock
 import httpx
+from .gpu import policy_from, device_args, gpu_info, QUERY_ARGS
 
 SLUG=re.compile(r'[a-z][a-z0-9-]{0,38}[a-z0-9]|[a-z]')
 def slug(value):
@@ -124,10 +125,40 @@ class Keycloak:
             r=c.get(root+'/'+found[0]['id']+'/client-secret',headers=headers); r.raise_for_status()
             return {'client_id':cid,'client_secret':r.json()['value']}
 
+# Use a private user-mode network per child rather than a named rootless
+# bridge. The latter requires Podman's shared rootless-netns Pasta PID file,
+# which some distribution security profiles reject in our custom runtime dir.
+# slirp4netns is installed by our Podman 4/5 host installer. Podman 6 removed it.
+NETWORK_PROBE_IMAGE = 'docker.io/library/python:3.12-slim-bookworm'
+NETWORK_PROBE_SERVER = """
+from http.server import BaseHTTPRequestHandler, HTTPServer
+import sys
+class Handler(BaseHTTPRequestHandler):
+    def do_GET(self):
+        data=sys.argv[1].encode()
+        self.send_response(200)
+        self.send_header('Content-Length',str(len(data)))
+        self.end_headers(); self.wfile.write(data)
+HTTPServer(('0.0.0.0',8000),Handler).serve_forever()
+"""
+
+
+def network_mode(version):
+    match = re.search(r'\bpodman version (\d+)\.', version, re.IGNORECASE)
+    if not match or int(match.group(1)) < 4:
+        raise RuntimeError('Expected Podman version 4 or newer')
+    if int(match.group(1)) < 6:
+        return 'slirp4netns:allow_host_loopback=false'
+    # Direct Pasta (not a named bridge); no automatic outbound port forwarding
+    # or explicit map-gw. Podman defaults to --no-map-gw.
+    return 'pasta:-T,none,-U,none'
+
+
 class Factory:
-    def __init__(self,state,zone,oidc,settings=None):
+    def __init__(self,state,zone,oidc,settings=None,gpu_policy=None):
         self.state=Path(state); self.state.mkdir(mode=0o700,parents=True,exist_ok=True)
         self.zone=zone; self.oidc=oidc; self.settings=settings or {}; self.lock=RLock()
+        self.gpu_policy=policy_from(gpu_policy or {})
         self.registry_path=self.state/'registry.json'; self.credentials=self.state/'credentials'; self.credentials.mkdir(mode=0o700,exist_ok=True); self.runtime_env=self.state/'runtime-env'; self.runtime_env.mkdir(mode=0o700,exist_ok=True)
     def host(self,name): return 'mcp-'+slug(name)+'.'+self.zone
     def resource(self,name): return 'https://'+self.host(name)+'/mcp'
@@ -152,12 +183,71 @@ class Factory:
                 n=int(line.rsplit(':',1)[1]);
                 if 1<=n<=65535: return n
         raise RuntimeError('Expected loopback-only Podman port mapping')
+    def network_mode(self):
+        return network_mode(self.podman(['--version']).stdout)
+    def probe_network(self,mode,gpu=False,log=None,egress=False):
+        """Actually start a disposable container with the chosen network + port.
+        No global network configuration, host mounts or privileged containers.
+        The caller holds the Factory deployment lock during a deploy.
+        """
+        if mode not in ('slirp4netns:allow_host_loopback=false','pasta:-T,none,-U,none'):
+            raise ValueError('Unsupported Factory network mode')
+        if self.podman(['info','--format','{{.Host.Security.Rootless}}']).stdout.strip()!='true':
+            raise RuntimeError('Factory network probe requires rootless Podman')
+        ident='usm-network-probe-'+secrets.token_hex(8)
+        nonce=secrets.token_hex(16)
+        command=['run','-d','--name',ident,'--label','io.universal-sandbox.factory=true',
+                 '--pull=missing','--security-opt=no-new-privileges','--cap-drop=ALL',
+                 '--network='+mode,'--publish','127.0.0.1::8000/tcp','--user','10001:10001']
+        if gpu: command.extend(device_args(self.gpu_policy))
+        if log:
+            with open(log,'a') as f: f.write('\nRootless network preflight: '+mode+'\n')
+        created=False
+        try:
+            self.podman([*command,NETWORK_PROBE_IMAGE,'python','-u','-c',NETWORK_PROBE_SERVER,nonce],log)
+            created=True
+            port=self.port(ident,8000)
+            deadline=time.monotonic()+30
+            with httpx.Client(timeout=3,trust_env=False,follow_redirects=False) as c:
+                while True:
+                    try:
+                        r=c.get(f'http://127.0.0.1:{port}/')
+                        if r.status_code==200 and r.text==nonce: break
+                    except httpx.HTTPError: pass
+                    if time.monotonic()>=deadline:
+                        raise RuntimeError('Factory network probe: no verified response on published loopback port')
+                    time.sleep(.25)
+            result={'network_mode':mode,'loopback_http':True,'rootless':True}
+            if gpu: result['gpu']=self.check_gpu(ident)
+            if egress:
+                # Explicit test of the actual public dependency of Stable Audio.
+                code="import urllib.request; r=urllib.request.urlopen('https://huggingface.co/api/models/stabilityai/stable-audio-3-optimized',timeout=20); assert r.status==200; print('HTTPS PASS')"
+                out=self.podman(['exec',ident,'python','-c',code])
+                if 'HTTPS PASS' not in out.stdout: raise RuntimeError('Factory outbound HTTPS verification failed')
+                result['huggingface_https']=True
+            if log:
+                with open(log,'a') as f: f.write('Rootless network preflight PASS\n')
+            return result
+        finally:
+            # Clean up only the random disposable probe, never user containers,
+            # networks, persistent volumes or all Podman state.
+            cleanup=self.podman(['rm','-f',ident],log,check=False)
+            if created and cleanup.returncode!=0:
+                raise RuntimeError('Factory network probe cleanup failed; inspect the disposable probe '+ident)
+    def check_gpu(self,container):
+        result=self.podman(['exec',container,*QUERY_ARGS])
+        return gpu_info(result.stdout)
     def activate(self,record,name):
+        if record.get('gpu',False):
+            device_args(self.gpu_policy)
+            if record.get('gpu_device')!=self.gpu_policy['device']:
+                raise RuntimeError('GPU policy changed: redeploy this revision with the current device')
         r=self.podman(['inspect','--format','{{.State.Running}}',record['container']]);
         if r.stdout.strip()!='true': self.podman(['start',record['container']])
         record=dict(record)
         record['local_port']=self.port(record['container'],record['container_port'])
         record['probe']=probe(record['local_port'],self.host(name))
+        if record.get('gpu',False): record['gpu_probe']=self.check_gpu(record['container'])
         return record
     def public_check(self,name):
         """Verify actual external DNS/TLS/tunnel and resource metadata, without sending credentials."""
@@ -171,22 +261,27 @@ class Factory:
             return {'verified':True}
         except (httpx.HTTPError,ValueError) as e:
             return {'verified':False,'error':str(e),'note':'Local build and route installed; check DNS, TLS and tunnel.'}
-    def deploy(self,name,archive,port,log,persistent_data=False):
+    def deploy(self,name,archive,port,log,persistent_data=False,gpu=False):
         name=slug(name)
         if type(port) is not int or not 1<=port<=65535: raise ValueError('Invalid container port')
+        if type(gpu) is not bool: raise ValueError('gpu must be boolean')
+        gpu_args=device_args(self.gpu_policy) if gpu else []
         with self.lock:
             data=self.registry(); old=data.get(name,{}); rev=secrets.token_hex(8)
-            container=f'usm-{name}-{rev}'; image='localhost/'+container+':release'; network='usm-net-'+name+'-'+rev; old_stopped=False
+            container=f'usm-{name}-{rev}'; image='localhost/'+container+':release'; old_stopped=False
+            mode=self.network_mode()
             with tempfile.TemporaryDirectory(dir=self.state,prefix='build-') as tmp:
                 src=Path(tmp)/'source'
                 safe_extract(archive,src,int(self.settings.get('FACTORY_MAX_EXPANDED','2147483648')),int(self.settings.get('FACTORY_MAX_FILES','100000')))
+                self.probe_network(mode,gpu=gpu,log=log)
                 try:
                     self.podman(['build','--force-rm','-t',image,str(src)],log)
-                    self.podman(['network','create',network],log)
-                    run=['run','-d','--name',container,'--label','io.universal-sandbox.factory=true','--security-opt=no-new-privileges','--cap-drop=ALL','--network='+network,'--restart=unless-stopped','--publish',f'127.0.0.1::{port}/tcp','--env','PUBLIC_HOST='+self.host(name),'--env','PUBLIC_BASE_URL=https://'+self.host(name)]
-                    for key,flag,default in [('FACTORY_MEMORY','--memory','2g'),('FACTORY_CPUS','--cpus','2'),('FACTORY_PIDS','--pids-limit','512')]:
-                        v=self.settings.get(key,default)
+                    run=['run','-d','--name',container,'--label','io.universal-sandbox.factory=true','--security-opt=no-new-privileges','--cap-drop=ALL','--network='+mode,'--restart=unless-stopped','--publish',f'127.0.0.1::{port}/tcp','--env','PUBLIC_HOST='+self.host(name),'--env','PUBLIC_BASE_URL=https://'+self.host(name)]
+                    run.extend(gpu_args)
+                    for key,flag,default,policy_key in [('FACTORY_MEMORY','--memory','2g','memory'),('FACTORY_CPUS','--cpus','2','cpus'),('FACTORY_PIDS','--pids-limit','512','pids')]:
+                        v=self.gpu_policy[policy_key] if gpu else self.settings.get(key,default)
                         if v not in ('','0'): run.extend([flag,v])
+                        elif gpu and policy_key=='pids': run.extend([flag,'-1'])
                     runtime=self.runtime_env/(name+'.env')
                     if runtime.is_file() and not runtime.is_symlink(): run.extend(['--env-file',str(runtime)])
                     if persistent_data:
@@ -196,11 +291,14 @@ class Factory:
                         self.podman(['stop',old['active']['container']],log); old_stopped=True
                     self.podman([*run,image],log)
                     local=self.port(container,port); result=probe(local,self.host(name))
+                    devices=self.check_gpu(container) if gpu else None
                     creds=self.oidc.provision(name,self.resource(name)); atomic_json(self.credentials/(name+'.json'),creds)
-                    record={'container':container,'image':image,'container_port':port,'local_port':local,'revision':rev,'probe':result,'deployed_at':time.time(),'persistent_data':bool(persistent_data),'network':network}
+                    record={'container':container,'image':image,'container_port':port,'local_port':local,'revision':rev,'probe':result,'deployed_at':time.time(),'persistent_data':bool(persistent_data),'network':None,'network_mode':mode}
+                    record.update(gpu=gpu)
+                    if gpu: record.update(gpu_device=self.gpu_policy['device'],gpu_probe=devices)
                     data[name]={'published':True,'active':record,'previous':old.get('active')}; self.save(data)
                 except BaseException:
-                    self.podman(['rm','-f',container],log,check=False); self.podman(['network','rm',network],log,check=False); self.podman(['rmi',image],log,check=False)
+                    self.podman(['rm','-f',container],log,check=False); self.podman(['rmi',image],log,check=False)
                     if old_stopped:
                         old['active']=self.activate(old['active'],name); data[name]=old; self.save(data)
                     raise

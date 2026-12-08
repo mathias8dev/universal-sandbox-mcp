@@ -17,6 +17,7 @@ Optional non-interactive environment variables (otherwise prompted):
   SETUP_TUNNEL_WILDCARD=0|1 (explicit opt-in for *.factory-zone, required for automatic child publication)
   SETUP_MAIN_TUNNEL=0|1 (legacy manual mode; 1 requires existing TUNNEL_TOKEN in .env)
   SETUP_WATCHDOG=0|1 (default 1)
+  SETUP_FACTORY_GPU=1 (verify and enable shared NVIDIA CDI after install)
   SETUP_MCP_PORT=18765 SETUP_AUTH_PORT=18766 SETUP_MAINT_PORT=18775
   SETUP_MAINT_AUTH_PORT=18776 SETUP_MAINT_KC_PORT=8786
 Requires Docker Engine/Compose, Python 3, systemd and an operator with sudo or root.
@@ -133,6 +134,9 @@ for attempt in {1..20}; do
   if [[ $attempt != 20 ]]; then sleep 10; fi
 done
 [[ $ready == 1 ]] || fail 'Local check did not pass; installation is retained. Inspect maintenance logs and README, then rerun the check. Do not delete volumes.'
+if [[ ${SETUP_FACTORY_GPU:-0} == 1 ]] || python3 -c 'import json; import sys; sys.exit(0 if json.load(open("deploy/factory-gpu.json"))["enabled"] else 1)'; then
+  "${PRIV[@]}" python3 "$ROOT/scripts/setup-factory-gpu.py"
+fi
 if [[ $SETUP_WATCHDOG == 1 ]]; then "${PRIV[@]}" systemctl enable --now universal-sandbox-watchdog.timer; fi
 if [[ $SETUP_TUNNEL_MODE == named ]]; then
   printf '\nCreating named tunnels, configuring DNS and checking public OAuth...\n'

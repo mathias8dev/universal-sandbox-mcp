@@ -255,3 +255,15 @@ Voir [README-INTEGRATION.md](README-INTEGRATION.md). `mise run verify:e2e` valid
 ## Audit de la V3.3 et correction du scope Subject
 
 Voir [README-AUDIT.md](README-AUDIT.md) pour les constats et les critères de réception, puis [README-SUBJECT.md](README-SUBJECT.md) pour le correctif qui remplace la dépendance au scope `basic` par un mapper Subject propre à chaque client. Un contrôle HTTP ou un test simulé ne constitue pas une validation complète.
+
+## GPU partagé des MCP enfants (CDI)
+
+Voir [README-FACTORY-GPU.md](README-FACTORY-GPU.md) pour activer le GPU NVIDIA partagé avec `mise run setup:gpu`, indépendamment du mode KVM/Docker du runner principal.
+
+## MCP Registry and Gateway
+
+See [README-FACTORY-REGISTRY.md](README-FACTORY-REGISTRY.md) for dynamic discovery, delegated invocation, permissions, external registration and verification.
+
+### Factory rootless networking
+
+See [network verification and migration](README-FACTORY-NETWORK.md). New children use an independent rootless user-mode network.

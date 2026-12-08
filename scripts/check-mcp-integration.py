@@ -23,11 +23,11 @@ CheckError = oauth.CheckError
 
 READ = {
     'sandbox': set('get_job_status list_jobs read_terminal list_terminals list_files read_file file_info system_info read_image'.split()),
-    'maintenance': set('infrastructure_status infrastructure_logs list_mcps mcp_logs job_status'.split()),
+    'maintenance': set('infrastructure_status infrastructure_logs list_mcps mcp_logs job_status search_mcps discover_mcp_tools describe_mcp_tool check_mcp_health refresh_mcp_registry list_mcp_dependencies invoke_mcp_read_tool'.split()),
 }
 WRITE = {
     'sandbox': set('execute_command execute_python start_job cancel_job open_terminal send_terminal terminal_key close_terminal create_workspace write_file remove_file download_file http_request browser_execute publish_artifact create_upload_url'.split()),
-    'maintenance': set('restart_service repair_infrastructure rebuild_service create_kvm_snapshot restore_kvm_snapshot resize_kvm prepare_mcp_upload deploy_mcp rollback_mcp stop_mcp start_mcp'.split()),
+    'maintenance': set('restart_service repair_infrastructure rebuild_service create_kvm_snapshot restore_kvm_snapshot resize_kvm prepare_mcp_upload deploy_mcp rollback_mcp stop_mcp start_mcp register_external_mcp unregister_external_mcp authorize_mcp_tools revoke_mcp_tools invoke_mcp_tool'.split()),
 }
 VERSION = '2025-06-18'
 INIT = {'jsonrpc':'2.0','id':1,'method':'initialize','params':{'protocolVersion':VERSION,'capabilities':{},'clientInfo':{'name':'usm-integration-test','version':'1.0'}}}

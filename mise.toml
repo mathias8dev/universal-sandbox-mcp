@@ -55,3 +55,28 @@ run = "sudo python3 scripts/reconcile-oauth.py"
 raw = true
 description = "Validate the deployed server end-to-end with real OAuth and safe MCP calls; not a ChatGPT entitlement check"
 run = "sudo /opt/universal-sandbox/maintenance-venv/bin/python scripts/check-mcp-integration.py"
+
+[tasks."setup:gpu"]
+raw = true
+description = "Operator-only: verify and enable shared NVIDIA CDI for the Factory, without changing KVM"
+run = "sudo python3 scripts/setup-factory-gpu.py"
+
+[tasks."verify:gpu"]
+raw = true
+description = "Run a real rootless Podman GPU smoke test using the current NVIDIA CDI policy"
+run = "sudo python3 scripts/setup-factory-gpu.py --check"
+
+[tasks."setup:registry"]
+raw = true
+description = "Operator-only: install reviewed registry source, preserving all deployments and credentials"
+run = "sudo python3 scripts/setup-factory-registry.py"
+
+[tasks."verify:registry"]
+raw = true
+description = "Real MCP protocol test with an isolated fixture and the installed SDK; no production action"
+run = "/opt/universal-sandbox/maintenance-venv/bin/python scripts/verify-registry.py"
+
+[tasks."verify:network"]
+raw = true
+description = "Start a real disposable rootless Podman network + GPU probe and test Stable Audio HTTPS access"
+run = "sudo /opt/universal-sandbox/maintenance-venv/bin/python scripts/verify-factory-network.py --egress"
