@@ -50,16 +50,82 @@ def test_maintenance_config(tmp_path):
     compose=yaml.safe_load((BASE/'compose.maintenance-auth.yml').read_text()); assert compose['name']!='universal-sandbox'
     assert compose['services']['keycloak']['ports']==['127.0.0.1:${MAINT_KC_PORT:-8786}:8080']
 
+class FakePodman:
+    """Strict, stateful Podman double. No command silently succeeds for a missing object."""
+    def __init__(self):
+        self.calls=[]; self.images={}; self.containers={}; self.volumes={}; self.networks=set(); self.port_counter=45123
+        self.failures=[]; self.shared_tags={}; self.default_user='10001'; self.exit_after=[]
+    def fail(self,prefix,code=125,after=False,count=1):
+        self.failures.append([tuple(prefix),code,after,count])
+    def result(self,args,code=0,out='',check=True):
+        if code and check: raise subprocess.CalledProcessError(code,args,output=out)
+        return SimpleNamespace(stdout=out,stderr='' if not code else 'injected or invalid command',returncode=code)
+    def __call__(self,args,log=None,check=True):
+        self.calls.append(args)
+        failure=next((x for x in self.failures if x[3]>0 and tuple(args[:len(x[0])])==x[0]),None)
+        if failure:
+            failure[3]-=1
+            if not failure[2]: return self.result(args,failure[1],check=check)
+        a=args; out=''; code=0
+        stores={'container':self.containers,'image':self.images,'volume':self.volumes,'network':self.networks}
+        if a[0]=='--version':out='podman version 5.7.0\n'
+        elif len(a)>2 and a[0] in stores and a[1]=='exists':code=0 if a[2] in stores[a[0]] else 1
+        elif a[:2]==['volume','create']:
+            name=a[-1]; existing=name in self.volumes
+            if existing and '--ignore' not in a:code=125
+            elif not existing:self.volumes[name]={'Name':name,'Driver':'local','Scope':'local','Options':{},'Labels':{v.split('=',1)[0]:v.split('=',1)[1] for i,v in enumerate(a) if i and a[i-1]=='--label'},'data':{}}
+            out=name+'\n'
+        elif a[:2]==['volume','inspect']:
+            v=self.volumes.get(a[-1]);code=0 if v else 125;out=json.dumps([v]) if v else ''
+        elif a[0]=='build':self.images[a[a.index('-t')+1]]=self.default_user
+        elif a[:2]==['image','inspect']:
+            code=0 if a[-1] in self.images else 125
+            out=(json.dumps(self.shared_tags.get(a[-1],[a[-1]])) if 'RepoTags' in a[3] else 'a'*64 if a[3]=='{{.Id}}' else self.images.get(a[-1],'')) if not code else ''
+        elif a[0]=='run':
+            name=a[a.index('--name')+1];image=a[-1]
+            assert image in self.images
+            if name in self.containers:code=125
+            else:
+                volume=a[a.index('--volume')+1].split(':')[0] if '--volume' in a else None
+                if volume:
+                    assert volume in self.volumes
+                    assert not any(c['running'] and c['volume']==volume for c in self.containers.values()), 'concurrent writers'
+                self.port_counter+=1
+                self.containers[name]={'running':True,'image':image,'port':self.port_counter,'volume':volume}
+        elif a[0]=='ps':
+            vol=next(x.split('=',1)[1] for x in a if x.startswith('volume='));out=''.join(k+'\n' for k,v in self.containers.items() if v['volume']==vol)
+        elif a[0]=='port':
+            c=self.containers.get(a[1]);code=0 if c and c['running'] else 125;out=f"127.0.0.1:{c['port']}\n" if not code else ''
+        elif a[0]=='inspect':
+            c=self.containers.get(a[-1]);code=0 if c else 125;out=str(c['running']).lower()+'\n' if c else ''
+        elif a[0]=='start':
+            c=self.containers.get(a[-1]);code=0 if c else 125
+            if c:
+                assert not c['volume'] or not any(k!=a[-1] and x['running'] and x['volume']==c['volume'] for k,x in self.containers.items()), 'concurrent writers'
+                c['running']=True
+        elif a[0]=='stop':
+            c=self.containers.get(a[-1]);code=0 if c else 125
+            if c:c['running']=False
+        elif a[0]=='rm':self.containers.pop(a[-1],None)
+        elif a[0]=='untag':
+            self.images.pop(a[-1],None)
+            for k,v in list(self.shared_tags.items()): self.shared_tags[k]=[x for x in v if x!=a[-1]]
+        elif a[0]=='rmi':
+            if any(c['image']==a[-1] for c in self.containers.values()):code=125
+            else:self.images.pop(a[-1],None)
+        elif a[:2]==['network','rm']:self.networks.discard(a[-1])
+        elif a[0]=='logs':out='fixture application log\n'
+        else:raise AssertionError('Unexpected Podman command: '+repr(a))
+        if failure and failure[2]:code=failure[1]
+        if log and out:
+            with open(log,'a') as f:f.write(out)
+        return self.result(args,code,out,check)
+
 def mocked_factory(tmp_path,monkeypatch):
-    f=Factory(tmp_path/'state','example.com',SimpleNamespace(provision=lambda n,r:{'client_id':'factory-'+n,'client_secret':'test'})); calls=[]
-    def run(args,log=None,check=True):
-        calls.append(args)
-        if args[0]=='--version': return SimpleNamespace(stdout='podman version 5.7.0\n',stderr='',returncode=0)
-        if args[0]=='port': return SimpleNamespace(stdout='127.0.0.1:45123\n',stderr='',returncode=0)
-        if args[0]=='inspect': return SimpleNamespace(stdout='false\n',stderr='',returncode=0)
-        return SimpleNamespace(stdout='',stderr='',returncode=0)
-    monkeypatch.setattr(f,'probe_network',lambda *args,**kwargs:{'loopback_http':True}); monkeypatch.setattr(f,'podman',run); monkeypatch.setattr(f,'public_check',lambda n:{'verified':True}); monkeypatch.setattr(factory,'probe',lambda p,h:{'tools':['ping'],'protocol':'2025-03-26'})
-    return f,calls
+    f=Factory(tmp_path/'state','example.com',SimpleNamespace(provision=lambda n,r:{'client_id':'factory-'+n,'client_secret':'test'}))
+    podman=FakePodman();f.fake_podman=podman
+    monkeypatch.setattr(f,'probe_network',lambda *args,**kwargs:{'loopback_http':True}); monkeypatch.setattr(f,'podman',podman); monkeypatch.setattr(f,'public_check',lambda n:{'verified':True}); monkeypatch.setattr(factory,'probe',lambda p,h:{'tools':['ping'],'protocol':'2025-03-26'})
+    return f,podman.calls
 
 def test_deploy_redeploy_and_rollback(tmp_path,monkeypatch):
     f,calls=mocked_factory(tmp_path,monkeypatch); z=archive(tmp_path/'source.zip'); log=tmp_path/'build.log'
@@ -81,7 +147,8 @@ def test_failed_candidate_preserves_route(tmp_path,monkeypatch):
     def fail(*a): raise RuntimeError('probe failure')
     monkeypatch.setattr(factory,'probe',fail)
     with pytest.raises(RuntimeError,match='probe failure'): f.deploy('sample',z,8000,log)
-    assert f.lookup('sample')==old['active']; assert calls[-2][0]=='rm' and calls[-1][0]=='rmi'
+    assert f.lookup('sample')==old['active']; assert any(c[0]=='rm' for c in calls) and any(c[0]=='rmi' for c in calls)
+    assert not f.tx_path('sample').exists()
 
 def test_stateful_deployment_mount_is_dedicated(tmp_path,monkeypatch):
     f,calls=mocked_factory(tmp_path,monkeypatch); z=archive(tmp_path/'source.zip'); log=tmp_path/'build.log'

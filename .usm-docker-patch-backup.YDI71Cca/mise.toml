@@ -1,0 +1,98 @@
+[tasks.build]
+run = "docker compose build"
+[tasks.up]
+run = "docker compose up -d --build"
+[tasks.tunnel]
+run = "docker compose --profile tunnel up -d --build"
+[tasks.gpu]
+run = "docker compose -f compose.yml -f compose.gpu.yml --profile tunnel up -d --build"
+[tasks.logs]
+run = "docker compose logs -f --tail=100"
+[tasks.status]
+run = "docker compose ps"
+[tasks.down]
+run = "docker compose down"
+[tasks.test]
+run = "python -m pytest -q tests"
+
+[tasks.kvm]
+run = "docker compose -f compose.yml -f compose.kvm.yml up -d --build"
+[tasks.kvm-tunnel]
+run = "docker compose -f compose.yml -f compose.kvm.yml --profile tunnel up -d --build"
+[tasks.kvm-logs]
+run = "docker compose -f compose.yml -f compose.kvm.yml logs -f --tail=100 runner"
+[tasks.kvm-console]
+run = "docker compose -f compose.yml -f compose.kvm.yml exec runner socat - UNIX-CONNECT:/vm/console.sock"
+[tasks.kvm-down]
+run = "docker compose -f compose.yml -f compose.kvm.yml down"
+
+[tasks.maintenance-check]
+run = "sudo python3 scripts/check-maintenance.py --public"
+[tasks.maintenance-logs]
+run = "sudo journalctl -u universal-sandbox-factory -u universal-sandbox-admin -f"
+
+[tasks.setup]
+raw = true
+description = "Configure and install primary sandbox, maintenance MCP and factory (operator review required)"
+run = "bash scripts/setup-all.sh"
+
+[tasks."setup:tunnel"]
+raw = true
+description = "Create or verify permanent Cloudflare tunnels using browser login"
+run = "bash scripts/setup-tunnel.sh"
+
+[tasks.reconcile]
+raw = true
+description = "Operator-only: reconcile reviewed sources, deployed service configuration and OAuth (preserves secrets and volumes)"
+run = "sudo python3 scripts/reconcile-install.py"
+
+[tasks."reconcile:oauth"]
+raw = true
+description = "Reconcile the two existing Keycloak realms without resetting credentials"
+run = "sudo python3 scripts/reconcile-oauth.py"
+
+[tasks."verify:e2e"]
+raw = true
+description = "Validate the deployed server end-to-end with real OAuth and safe MCP calls; not a ChatGPT entitlement check"
+run = "sudo /opt/universal-sandbox/maintenance-venv/bin/python scripts/check-mcp-integration.py"
+
+[tasks."setup:gpu"]
+raw = true
+description = "Operator-only: verify and enable shared NVIDIA CDI for the Factory, without changing KVM"
+run = "sudo python3 scripts/setup-factory-gpu.py"
+
+[tasks."verify:gpu"]
+raw = true
+description = "Run a real rootless Podman GPU smoke test using the current NVIDIA CDI policy"
+run = "sudo python3 scripts/setup-factory-gpu.py --check"
+
+[tasks."setup:registry"]
+raw = true
+description = "Operator-only: install reviewed registry source, preserving all deployments and credentials"
+run = "sudo python3 scripts/setup-factory-registry.py"
+
+[tasks."verify:registry"]
+raw = true
+description = "Real MCP protocol test with an isolated fixture and the installed SDK; no production action"
+run = "/opt/universal-sandbox/maintenance-venv/bin/python scripts/verify-registry.py"
+
+[tasks."verify:network"]
+raw = true
+description = "Start a real disposable rootless Podman network + GPU probe and test Stable Audio HTTPS access"
+run = "sudo /opt/universal-sandbox/maintenance-venv/bin/python scripts/verify-factory-network.py --egress"
+
+[tasks."verify:factory-storage"]
+raw = true
+description = "Verify real persistent storage, build, deployment, failed update recovery and rollback using disposable rootless Podman fixtures"
+run = "sudo /opt/universal-sandbox/maintenance-venv/bin/python scripts/verify-factory-lifecycle.py"
+
+
+[tasks."setup:docker"]
+raw = true
+description = "Operator-only: migrate Factory to existing default Docker, preserving data and registry"
+run = "sudo /opt/universal-sandbox/maintenance-venv/bin/python scripts/setup-factory-docker.py"
+
+[tasks."verify:docker"]
+raw = true
+description = "Verify real Docker Factory lifecycle with a disposable fixture"
+run = "sudo /opt/universal-sandbox/maintenance-venv/bin/python scripts/verify-docker-host.py"

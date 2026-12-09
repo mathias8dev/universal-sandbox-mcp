@@ -1,17 +1,19 @@
 """Independent OAuth-authenticated MCP plus per-app authenticated streamable-HTTP router."""
 from __future__ import annotations
 from contextlib import asynccontextmanager
-import asyncio, json, os, re, secrets, time
+import asyncio, json, logging, os, re, secrets, time
 from pathlib import Path
 import httpx, jwt
 from fastapi import FastAPI, Request, HTTPException
-from fastapi.responses import JSONResponse, StreamingResponse
+from fastapi.responses import JSONResponse, StreamingResponse, FileResponse
 from mcp.server.fastmcp import FastMCP
 from mcp.server.transport_security import TransportSecuritySettings
 from mcp.types import ToolAnnotations
 from .factory import Factory, Keycloak, slug, atomic_json
 from .jobs import Jobs
+from .sources import ttl, DEFAULT_TTL
 from .gpu import read_policy
+from .cgroups import prepare_delegated_cgroup, resource_limits
 from .registry import MCPRegistry
 from .admin import request as admin_request
 
@@ -19,8 +21,15 @@ HOST=os.environ['MAINT_HOST']; BASE='https://'+HOST; ZONE=os.environ['FACTORY_ZO
 STATE=Path(os.environ.get('FACTORY_STATE','/var/lib/universal-sandbox-factory'))
 ADMIN_SOCKET=os.environ.get('ADMIN_SOCKET','/run/universal-sandbox-admin/admin.sock')
 PROVISIONER=Keycloak(KC,REALM,os.environ['FACTORY_PROVISIONER_SECRET'],os.environ['CHATGPT_CALLBACK'])
-FACTORY=Factory(STATE,ZONE,PROVISIONER,os.environ,read_policy(Path(__file__).resolve().parents[1]/'deploy/factory-gpu.json')); JOBS=Jobs(STATE/'jobs')
+if os.environ.get('FACTORY_BACKEND','podman')=='docker':
+    from .docker_backend import DockerFactory,SOCKET
+    FACTORY=DockerFactory(STATE,ZONE,PROVISIONER,os.environ,read_policy(Path(__file__).resolve().parents[1]/'deploy/factory-gpu.json'),broker_socket=os.environ.get('FACTORY_DOCKER_SOCKET',SOCKET))
+else:
+    FACTORY=Factory(STATE,ZONE,PROVISIONER,os.environ,read_policy(Path(__file__).resolve().parents[1]/'deploy/factory-gpu.json'))
+    FACTORY.cgroup_delegate=prepare_delegated_cgroup
+JOBS=Jobs(STATE/'jobs')
 REGISTRY=MCPRegistry(FACTORY,Path(__file__).resolve().parents[1]/'deploy/factory-registry.json')
+FACTORY.reserved_names=lambda: set(REGISTRY.config()['external'])
 UPLOADS=STATE/'uploads'; UPLOADS.mkdir(mode=0o700,exist_ok=True)
 JWKS=jwt.PyJWKClient(KC+'/realms/maintenance/protocol/openid-connect/certs',lifespan=300,timeout=5)
 OWNER='maintenance-owner'; SCOPE='maintenance:admin'; FACTORY_SCOPE='factory:use'
@@ -87,7 +96,7 @@ def resize_kvm(cpus:int|str,ram_mb:int|str,disk_gb:int)->dict:
     return admin_job('resize_kvm',cpus=cpus,ram_mb=ram_mb,disk_gb=disk_gb)
 @mcp.tool(meta=META,annotations=WRITE)
 def prepare_mcp_upload(name:str)->dict:
-    """Create a one-time 15-minute PUT URL to upload a ZIP containing Dockerfile at root. Upload source only, no secrets. Then call deploy_mcp using the returned upload_id."""
+    """Create a one-time 15-minute PUT URL to upload a source ZIP (then deploy_mcp) or a portable source bundle (then import_mcp_bundle). Upload authorized source only; never include secrets."""
     name=slug(name); ident=secrets.token_hex(16); token=secrets.token_urlsafe(32)
     atomic_json(UPLOADS/(ident+'.json'),{'name':name,'token':token,'expires':time.time()+900,'status':'pending'})
     return {'upload_id':ident,'url':BASE+'/factory-upload/'+ident+'/'+token,'method':'PUT','expires_in':900}
@@ -98,18 +107,54 @@ def upload_id(value):
 
 @mcp.tool(meta=META,annotations=WRITE)
 def deploy_mcp(name:str,upload_id_value:str,container_port:int=8000,persistent_data:bool=False,gpu:bool=False)->dict:
-    """Build ZIP with rootless Podman, probe MCP initialize and tools/list, provision OAuth, switch public route only on success. A previous healthy deployment is retained. persistent_data mounts a dedicated /data volume; updating stateful apps causes downtime and rollback does not revert data. gpu=True requests shared NVIDIA CDI access, only when enabled by the host operator. No GPU is attached during build. Use job_status to follow."""
+    """Build ZIP with the configured Factory container engine, probe MCP initialize and tools/list, provision OAuth, switch public route only on success. A previous healthy deployment is retained. persistent_data mounts a dedicated /data volume; updating stateful apps causes downtime and rollback does not revert data. gpu=True requests shared NVIDIA CDI access, only when enabled by the host operator. No GPU is attached during build. Use job_status to follow."""
     if gpu and not FACTORY.gpu_policy['enabled']: raise ValueError('Shared GPU is disabled; the host operator must run mise run setup:gpu')
-    name=slug(name); ident=upload_id(upload_id_value); p=UPLOADS/(ident+'.json'); record=json.loads(p.read_text())
+    name=FACTORY.validate_deploy(name,container_port,persistent_data,gpu)
+    return submit_upload(name,upload_id_value,'deploy',lambda archive,log:FACTORY.deploy(name,archive,container_port,log,persistent_data,gpu=gpu))
+
+def submit_upload(name,upload_id_value,kind,operation):
+    ident=upload_id(upload_id_value); p=UPLOADS/(ident+'.json'); record=json.loads(p.read_text())
     if record.get('name')!=name or record.get('status')!='uploaded' or time.time()>record['expires']: raise ValueError('Missing, expired, used or wrong upload')
     # Claim once with O_EXCL, including concurrent callers.
-    claim=UPLOADS/(ident+'.claimed'); fd=os.open(claim,os.O_CREAT|os.O_EXCL|os.O_WRONLY,0o600); os.close(fd)
     archive=UPLOADS/(ident+'.zip')
+    if not archive.is_file() or archive.is_symlink(): raise ValueError('Uploaded archive is missing or invalid')
+    claim=UPLOADS/(ident+'.claimed'); fd=os.open(claim,os.O_CREAT|os.O_EXCL|os.O_WRONLY,0o600); os.close(fd)
     def build(log):
-        try: return FACTORY.deploy(name,archive,container_port,log,persistent_data,gpu=gpu)
+        try: return operation(archive,log)
         finally:
             archive.unlink(missing_ok=True); p.unlink(missing_ok=True); claim.unlink(missing_ok=True)
-    return JOBS.submit('deploy:'+name,build)
+    try: return JOBS.submit(kind+':'+name,build)
+    except BaseException:
+        claim.unlink(missing_ok=True)
+        raise
+@mcp.tool(meta=META,annotations=READ)
+def list_mcp_versions(name:str)->dict:
+    """List retained Factory source revisions, including failed attempts. Older deployments may have no source archive. Also reports whether an exact OCI image was archived or a retained image can be exported."""
+    return {'name':slug(name),'versions':FACTORY.list_source_versions(name)}
+
+@mcp.tool(meta=META,annotations=WRITE)
+def export_mcp_source(name:str,revision:str|None=None,ttl_seconds:int=86400)->dict:
+    """Create a private expiring download link to the exact archived source ZIP (active revision by default). Explicit owner authorization required for export. The link is a bearer secret; share only with the intended recipient. No runtime secrets or volumes are added. Uploaded sources may contain whatever their author originally included."""
+    return FACTORY.export_source(name,revision,BASE,ttl_seconds)
+
+@mcp.tool(meta=META,annotations=WRITE)
+def export_mcp_bundle(name:str,revision:str|None=None,include_image:bool=False,ttl_seconds:int=86400)->dict:
+    """Queue creation of a portable downloadable bundle: exact source ZIP, manifest, and optionally the retained OCI container image. include_image=true saves the exact image for future exports; no rebuild, volume or runtime secrets. Poll job_status for the expiring link, SHA-256 and size. Retired images must have been archived before retirement. The link is a bearer secret; share only with the authorized recipient."""
+    name,revision=FACTORY.source_revision(name,revision);ttl(ttl_seconds)
+    return JOBS.submit('export-source:'+name,lambda log:FACTORY.export_bundle(name,revision,BASE,include_image,ttl_seconds,log))
+
+@mcp.tool(meta=META,annotations=WRITE)
+def import_mcp_bundle(name:str,upload_id_value:str)->dict:
+    """Import and deploy a portable bundle uploaded via prepare_mcp_upload for this exact name. Verifies optional OCI image archive integrity but rebuilds owner-authorized source on this host; never loads arbitrary imported image tags. Current GPU/volume/OAuth policy checks apply. Existing runtime secrets are not imported. Use job_status."""
+    name=slug(name)
+    return submit_upload(name,upload_id_value,'import',lambda archive,log:FACTORY.import_bundle(name,archive,log))
+
+@mcp.tool(meta=META,annotations=WRITE)
+def rebuild_mcp_source(name:str,revision:str)->dict:
+    """Rebuild an archived revision under the same name using its recorded deployment profile. Creates a new revision; never reverts persistent application data. Current host policies apply. Use job_status."""
+    name=slug(name);FACTORY.sources.metadata(name,revision,verify=True)
+    return JOBS.submit('rebuild-source:'+name,lambda log:FACTORY.rebuild_source(name,revision,log))
+
 @mcp.tool(meta=META,annotations=READ)
 def list_mcps()->list:
     """List deployed child MCPs, stable public HTTPS URLs, active/previous revisions and OAuth client IDs. No secrets returned."""
@@ -199,10 +244,18 @@ async def invoke_mcp_tool(name:str,tool_name:str,arguments:dict,timeout_seconds:
 
 @asynccontextmanager
 async def lifespan(app):
+    # Prepare the real runtime before reconciliation, builds or Podman pause
+    # creation. An unavailable cgroup leaves the read/recovery endpoint alive;
+    # the operator installer requires the actual readiness flag before commit.
+    try:
+        FACTORY.delegated_parent()
+    except Exception as exc:
+        logging.getLogger(__name__).error('Factory cgroup runtime not ready: %s',exc)
     # Reconciliation must not block startup or the recovery endpoint.
     async def repair_loop():
         while True:
-            await asyncio.to_thread(FACTORY.reconcile)
+            try: await asyncio.to_thread(FACTORY.reconcile)
+            except Exception: logging.getLogger(__name__).exception('Factory reconciliation failed; retrying on next cycle')
             await asyncio.sleep(120)
     task=asyncio.create_task(repair_loop())
     try:
@@ -243,7 +296,7 @@ async def route(req:Request,call_next):
     return StreamingResponse(stream(),status_code=response.status_code,headers=out)
 
 @app.get('/health')
-def health(): return {'ok':True,'service':'maintenance-factory','shared_gpu_enabled':FACTORY.gpu_policy['enabled'],'registry_version':1}
+def health(): return {'ok':True,'service':'maintenance-factory','shared_gpu_enabled':FACTORY.gpu_policy['enabled'],'registry_version':1,'factory_lifecycle_version':2,'factory_cgroup_version':1,'factory_cgroup_ready':bool(FACTORY._cgroup_parent),'factory_resources_version':1,'factory_sources_version':1,'factory_backend':FACTORY.backend,'factory_docker_ready':FACTORY.backend=='docker' and bool(FACTORY._cgroup_parent),'cpu_resource_policy':resource_limits(FACTORY.settings,FACTORY.gpu_policy,False)[1]}
 @app.get('/.well-known/oauth-protected-resource')
 @app.get('/.well-known/oauth-protected-resource/mcp')
 def resource_metadata(): return metadata(HOST,SCOPE)
@@ -267,5 +320,16 @@ async def upload(ident:str,token:str,req:Request):
         os.replace(tmp,dest); r.update(status='uploaded',expires=time.time()+3600,bytes=count); r.pop('token',None); atomic_json(p,r)
         return {'upload_id':ident,'bytes':count}
     finally: tmp.unlink(missing_ok=True)
+
+@app.api_route('/factory-source-export/{ident}/{token}',methods=['GET','HEAD'])
+def download_source(ident:str,token:str):
+    # Only the maintenance-host route can reach this handler. Expiring bearer
+    # links are issued only via owner-authenticated MCP. Supports byte ranges
+    # with Starlette FileResponse; no archive generation on the HTTP request.
+    try: source,grant=FACTORY.sources.resolve_export(ident,token)
+    except (OSError,ValueError,TypeError,KeyError):raise HTTPException(404,'Source export unavailable') from None
+    filename=grant['name']+'-'+grant['revision']+'-'+grant['kind']+'.zip'
+    headers={'Cache-Control':'private, no-store','Referrer-Policy':'no-referrer','X-Content-Type-Options':'nosniff','X-Content-SHA256':grant['sha256']}
+    return FileResponse(source,media_type='application/zip',filename=filename,headers=headers)
 
 app.mount('/',mcp.streamable_http_app())

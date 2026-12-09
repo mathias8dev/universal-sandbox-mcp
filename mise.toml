@@ -80,3 +80,24 @@ run = "/opt/universal-sandbox/maintenance-venv/bin/python scripts/verify-registr
 raw = true
 description = "Start a real disposable rootless Podman network + GPU probe and test Stable Audio HTTPS access"
 run = "sudo /opt/universal-sandbox/maintenance-venv/bin/python scripts/verify-factory-network.py --egress"
+
+[tasks."verify:factory-storage"]
+raw = true
+description = "Verify real persistent storage, build, deployment, failed update recovery and rollback using disposable rootless Podman fixtures"
+run = "sudo /opt/universal-sandbox/maintenance-venv/bin/python scripts/verify-factory-lifecycle.py"
+
+
+[tasks."setup:docker"]
+raw = true
+description = "Operator-only: migrate Factory to existing default Docker, preserving data and registry"
+run = "sudo /opt/universal-sandbox/maintenance-venv/bin/python scripts/setup-factory-docker.py"
+
+[tasks."verify:docker"]
+raw = true
+description = "Verify real Docker Factory lifecycle with a disposable fixture"
+run = "sudo /opt/universal-sandbox/maintenance-venv/bin/python scripts/verify-docker-host.py"
+
+[tasks."verify:docker:preflight"]
+raw = true
+description = "Verify native Docker helper and configured CUDA before migration; no service changes"
+run = "sudo /opt/universal-sandbox/maintenance-venv/bin/python scripts/setup-factory-docker.py --preflight"

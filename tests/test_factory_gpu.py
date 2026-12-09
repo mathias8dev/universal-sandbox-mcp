@@ -68,7 +68,7 @@ def test_gpu_run_and_no_gpu_during_build(tmp_path,monkeypatch):
     assert run[run.index('--device')+1]=='nvidia.com/gpu=all'
     assert run[run.index('--group-add')+1]=='keep-groups'
     assert '--privileged' not in run and '--security-opt=no-new-privileges' in run and '--cap-drop=ALL' in run
-    assert '--memory' not in run and '--cpus' not in run and run[run.index('--pids-limit')+1]=='-1'
+    assert run[run.index('--memory')+1]=='0' and run[run.index('--cpus')+1]=='0' and run[run.index('--pids-limit')+1]=='-1'
     assert run[run.index('--volume')+1]=='usm-data-audio:/data:U'
     assert any(c[0]=='exec' and c[2:]==QUERY_ARGS for c in calls)
     assert r['active']['gpu_device']=='nvidia.com/gpu=all'
@@ -89,7 +89,7 @@ def test_gpu_probe_failure_preserves_cpu_deployment(tmp_path,monkeypatch):
     first=f.deploy('audio',z,8000,log)
     with pytest.raises(subprocess.CalledProcessError): f.deploy('audio',z,8000,log,gpu=True)
     assert f.lookup('audio')==first['active']
-    assert calls[-2][0]=='rm'
+    assert any(c[0]=='rm' for c in calls)
 
 
 def test_rollback_retains_gpu_config_and_reprobes(tmp_path,monkeypatch):
@@ -111,7 +111,7 @@ def test_policy_change_does_not_start_old_gpu_device(tmp_path,monkeypatch):
     f.deploy('audio',archive(tmp_path/'a.zip'),8000,tmp_path/'log',gpu=True)
     f.stop('audio'); calls.clear(); f.gpu_policy=policy_from({'enabled':True,'device':'nvidia.com/gpu=1'})
     with pytest.raises(RuntimeError,match='GPU policy changed'): f.start('audio')
-    assert not calls
+    assert not any(c[0] in ('start','run') for c in calls)
 
 
 def test_real_probe_checks_rootless_and_cuda_roundtrip(monkeypatch):

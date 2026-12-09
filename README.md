@@ -233,7 +233,7 @@ Le sandbox peut produire un patch ou une nouvelle version du code de la V3. Les 
 
 ## 7. Paramètres et limites
 
-Les plafonds V2 restent désactivables. Les **enfants** ont par défaut 2 Gio de mémoire, 2 CPU et 512 processus, réglables dans `/etc/universal-sandbox/factory.env` (`FACTORY_MEMORY`, `FACTORY_CPUS`, `FACTORY_PIDS` ; `0` omet le plafond). Les archives sont limitées par défaut à 512 Mio upload, 2 Gio décompressés et 100 000 entrées (`FACTORY_MAX_UPLOAD`, `FACTORY_MAX_EXPANDED`, `FACTORY_MAX_FILES`, `0` désactive le plafond concerné). Ces garde-fous protègent le disque et les ressources partagées. Les builds peuvent consommer davantage de ressources que les limites d'exécution des enfants : prévoir un hôte dédié. Redémarrer `universal-sandbox-factory` après modification de la configuration ; elle s'applique aux nouveaux déploiements. Les limites de Cloudflare et du client MCP restent externes à la V3. Cloudflare peut refuser un gros upload avant que le serveur ne le reçoive ; dans ce cas, utiliser des petits archives de sources et télécharger les dépendances lors du build, ou un canal de transfert local approprié. Ne jamais rendre les ports enfants accessibles publiquement sans le gateway OAuth.
+Les plafonds V2 restent désactivables. Les **enfants** ne reçoivent par défaut aucun plafond individuel CPU, RAM ou PID. Des plafonds explicites restent configurables dans `/etc/universal-sandbox/factory.env` (`FACTORY_MEMORY`, `FACTORY_CPUS`, `FACTORY_PIDS` ; `0` désactive le plafond correspondant). Voir [les mesures et la politique de ressources](README-FACTORY-RESOURCES.md). Les archives sont limitées par défaut à 512 Mio upload, 2 Gio décompressés et 100 000 entrées (`FACTORY_MAX_UPLOAD`, `FACTORY_MAX_EXPANDED`, `FACTORY_MAX_FILES`, `0` désactive le plafond concerné). Ces garde-fous protègent le disque et les ressources partagées. Les builds peuvent consommer davantage de ressources que les limites d'exécution des enfants : prévoir un hôte dédié. Redémarrer `universal-sandbox-factory` après modification de la configuration ; elle s'applique aux nouveaux déploiements. Les limites de Cloudflare et du client MCP restent externes à la V3. Cloudflare peut refuser un gros upload avant que le serveur ne le reçoive ; dans ce cas, utiliser des petits archives de sources et télécharger les dépendances lors du build, ou un canal de transfert local approprié. Ne jamais rendre les ports enfants accessibles publiquement sans le gateway OAuth.
 
 Les versions précédentes sont conservées sur disque (une révision de rollback par app), les images et conteneurs abandonnés lors d'un crash du superviseur peuvent nécessiter un nettoyage local. Ne pas utiliser `podman system prune -a --volumes` sans vérifier les révisions et volumes à conserver. Pas de suppression automatique des données ni de modification automatique des DNS hors wildcard. Les deux modes d'exécution principaux restent Docker/GPU ou KVM ; la fabrique V3 utilise Podman rootless sur l'hôte Linux du superviseur, pas Docker dans la VM principale. Pour une isolation matérielle supplémentaire, déployer l'ensemble du plan de contrôle V3 sur une VM Linux dédiée disposant des ressources nécessaires.
 
@@ -267,3 +267,13 @@ See [README-FACTORY-REGISTRY.md](README-FACTORY-REGISTRY.md) for dynamic discove
 ### Factory rootless networking
 
 See [network verification and migration](README-FACTORY-NETWORK.md). New children use an independent rootless user-mode network.
+
+### Résilience de la Factory
+
+Voir [README-FACTORY-RESILIENCE.md](README-FACTORY-RESILIENCE.md) pour les volumes persistants, la reprise de transaction et le test réel `mise run verify:factory-storage`.
+
+Délégation cgroup rootless et vérification réelle du runtime : [README-FACTORY-CGROUPS.md](README-FACTORY-CGROUPS.md).
+
+### Factory source backups
+
+See [Factory source archives and OCI image exports](README-FACTORY-SOURCES.md).

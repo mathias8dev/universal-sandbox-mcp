@@ -14,7 +14,7 @@ UNITDIR=Path('/etc/systemd/system')
 FACTORY='universal-sandbox-factory.service'
 ADMIN='universal-sandbox-admin.service'
 # Explicit operator-reviewed files only. No project .env, source-generated code or host mounts copied here.
-FILES=('compose.yml','compose.maintenance-auth.yml','.env.example','mise.toml','README.md','README-v2.md','scripts/setup.py','scripts/setup-all.sh','scripts/setup-tunnel.sh','scripts/setup-named-tunnels.py','scripts/install-maintenance.sh','scripts/check-maintenance.py','scripts/check-ports.py','scripts/reconcile-oauth.py','scripts/reconcile-install.py','maintenance/setup.py','maintenance/factory.py','scripts/verify-factory-network.py','README-FACTORY-NETWORK.md','maintenance/gpu.py','maintenance/registry.py','deploy/factory-registry.json','scripts/setup-factory-registry.py','scripts/verify-registry.py','README-FACTORY-REGISTRY.md','maintenance/server.py','deploy/factory-gpu.json','scripts/setup-factory-gpu.py','README-FACTORY-GPU.md','maintenance/admin.py','scripts/check-mcp-oauth.py','scripts/check-mcp-integration.py','README-INTEGRATION.md','README-AUDIT.md','README-SUBJECT.md','maintenance/universal-sandbox-factory.service')
+FILES=('maintenance/docker_backend.py','maintenance/docker_broker.py','maintenance/docker_migrate.py','maintenance/universal-sandbox-docker-broker.service','maintenance/docker-factory.conf','scripts/setup-factory-docker.py','scripts/verify-docker-lifecycle.py','scripts/verify-docker-host.py','README-FACTORY-DOCKER.md','compose.yml','compose.maintenance-auth.yml','.env.example','mise.toml','README.md','README-v2.md','scripts/setup.py','scripts/setup-all.sh','scripts/setup-tunnel.sh','scripts/setup-named-tunnels.py','scripts/install-maintenance.sh','scripts/check-maintenance.py','scripts/check-ports.py','scripts/reconcile-oauth.py','scripts/reconcile-install.py','maintenance/setup.py','maintenance/factory.py','maintenance/sources.py','maintenance/cgroups.py','maintenance/resources.py','README-FACTORY-SOURCES.md','README-FACTORY-CGROUPS.md','README-FACTORY-RESOURCES.md','scripts/verify-factory-lifecycle.py','README-FACTORY-RESILIENCE.md','scripts/verify-factory-network.py','README-FACTORY-NETWORK.md','maintenance/gpu.py','maintenance/registry.py','deploy/factory-registry.json','scripts/setup-factory-registry.py','scripts/verify-registry.py','README-FACTORY-REGISTRY.md','maintenance/server.py','deploy/factory-gpu.json','scripts/setup-factory-gpu.py','README-FACTORY-GPU.md','maintenance/admin.py','scripts/check-mcp-oauth.py','scripts/check-mcp-integration.py','README-INTEGRATION.md','README-AUDIT.md','README-SUBJECT.md','maintenance/universal-sandbox-factory.service')
 
 def env(path):
     return dict(line.split('=',1) for line in path.read_text().splitlines() if '=' in line and not line.startswith('#'))
@@ -99,6 +99,7 @@ def update_template(path,realm,mapper,subject):
 
 
 def main():
+
     if os.geteuid()!=0: raise SystemExit('Run this reviewed local source with sudo (mise run reconcile).')
     if ROOT==CONTROL: raise SystemExit('Run from your original operator checkout, not the installed control directory.')
     mainenv=ROOT/'.env'; controlenv=CONTROL/'.env'; maintenv=CONTROL/'.maintenance.env'; factoryenv=SYSTEM/'factory.env'

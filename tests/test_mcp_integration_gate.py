@@ -13,7 +13,7 @@ m=importlib.util.module_from_spec(SPEC); SPEC.loader.exec_module(m)
 def tools(realm):
     return [{'name':name,'description':'Test tool', 'inputSchema':{'type':'object','properties':{}},'annotations':{'readOnlyHint':name in m.READ[realm]}} for name in sorted(m.READ[realm]|m.WRITE[realm])]
 
-@pytest.mark.parametrize('realm,filename,count',[('sandbox','gateway/app.py',25),('maintenance','maintenance/server.py',28)])
+@pytest.mark.parametrize('realm,filename,count',[('sandbox','gateway/app.py',25),('maintenance','maintenance/server.py',33)])
 def test_source_inventory_and_annotations(realm,filename,count):
     actual={}
     for node in ast.walk(ast.parse((ROOT/filename).read_text())):
@@ -196,7 +196,7 @@ def test_real_sdk_list_result_formats(monkeypatch):
         """Return the child MCP registry, like the production tool."""
         return records
 
-    with TestClient(sdk.streamable_http_app(),base_url='http://127.0.0.1') as client:
+    with TestClient(sdk.streamable_http_app(),base_url='http://127.0.0.1:8765') as client:
         def http(url,*,payload,headers):
             # This independent, in-process SDK fixture has no auth middleware.
             # Remove the ChatGPT Origin header for its localhost-only server.
@@ -204,7 +204,7 @@ def test_real_sdk_list_result_formats(monkeypatch):
             r=client.post('/mcp',json=payload,headers=headers)
             return r.status_code,r.headers,r.content
         monkeypatch.setattr(m.oauth,'http',http)
-        session=m.Session('http://127.0.0.1/mcp',{},'fixture-only'); session.initialize()
+        session=m.Session('http://127.0.0.1:8765/mcp',{},'fixture-only'); session.initialize()
         for count in (0,1,3):
             records[:]=[child_record(f'test-{i}') for i in range(count)]
             assert session.call('list_mcps',{})==records

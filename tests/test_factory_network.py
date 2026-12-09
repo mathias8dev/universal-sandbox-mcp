@@ -42,9 +42,9 @@ def test_legacy_named_network_cleanup_only_when_retiring_old_revision(tmp_path,m
     f,calls=mocked_factory(tmp_path,monkeypatch)
     z=archive(tmp_path/'a.zip');log=tmp_path/'build.log'
     a=f.deploy('audio',z,8000,log);f.deploy('audio',z,8000,log)
-    data=f.registry();data['audio']['previous']['network']='usm-net-audio-legacy';f.save(data)
+    data=f.registry();data['audio']['previous']['network']='usm-net-audio-legacy';f.fake_podman.networks.add('usm-net-audio-legacy');f.save(data)
     calls.clear();f.deploy('audio',z,8000,log)
-    assert [c for c in calls if c[0]=='network']==[['network','rm','usm-net-audio-legacy']]
+    assert [c for c in calls if c[:2]==['network','rm']]==[['network','rm','usm-net-audio-legacy']]
     assert f.lookup('audio')['network'] is None
 
 

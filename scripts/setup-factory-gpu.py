@@ -27,11 +27,33 @@ PROBE_IMAGE = 'docker.io/library/python:3.12-slim-bookworm'
 # No CUDA toolkit inside the probe image is required: CDI injects the host driver.
 CUDA_PROBE = r'''
 import ctypes as C
+import glob
 import json
+import os
+import platform
+import shutil
 import subprocess
+import sys
 
-smi = subprocess.run(['nvidia-smi','--query-gpu=name,memory.total','--format=csv,noheader,nounits'],check=True,capture_output=True,text=True).stdout
-lib = C.CDLL('libcuda.so.1')
+def diagnostic():
+    return json.dumps({'machine':platform.machine(),'uid':os.getuid(),
+        'nvidia_smi_path':shutil.which('nvidia-smi'),
+        'nvidia_devices':glob.glob('/dev/nvidia*'),
+        'path':os.environ.get('PATH','')})
+smi_path=shutil.which('nvidia-smi')
+if not smi_path:
+    smi_path=next((x for x in ('/usr/bin/nvidia-smi','/usr/local/nvidia/bin/nvidia-smi')
+                   if os.path.isfile(x) and os.access(x,os.X_OK)),None)
+if not smi_path:raise RuntimeError('NVIDIA utility not injected by CDI: '+diagnostic())
+try:
+    smi=subprocess.run([smi_path,'--query-gpu=name,memory.total','--format=csv,noheader,nounits'],
+                       check=True,capture_output=True,text=True).stdout
+except (OSError,subprocess.CalledProcessError) as exc:
+    raise RuntimeError('nvidia-smi execution failed: '+str(exc)+' '+str(getattr(exc,'stderr',''))+' '+diagnostic()) from exc
+try:
+    lib = C.CDLL('libcuda.so.1')
+except OSError as exc:
+    raise RuntimeError('CUDA driver library not available: '+str(exc)+' '+diagnostic()) from exc
 def bind(name, args):
     f=getattr(lib,name); f.argtypes=args; f.restype=C.c_int
     def call(*values):
@@ -59,8 +81,8 @@ print(json.dumps({'nvidia_smi':smi,'cuda_devices':count.value,'cuda_memory_round
 
 # Only these reviewed source files are installed, not arbitrary host paths.
 FILES = (
-    'maintenance/gpu.py', 'maintenance/factory.py', 'maintenance/server.py',
-    'scripts/verify-factory-network.py', 'README-FACTORY-NETWORK.md',
+    'maintenance/gpu.py', 'maintenance/factory.py','maintenance/sources.py','README-FACTORY-SOURCES.md','maintenance/cgroups.py','maintenance/resources.py','README-FACTORY-CGROUPS.md','README-FACTORY-RESOURCES.md', 'maintenance/server.py',
+    'scripts/verify-factory-lifecycle.py','README-FACTORY-RESILIENCE.md','scripts/verify-factory-network.py', 'README-FACTORY-NETWORK.md',
     'maintenance/registry.py', 'deploy/factory-registry.json', 'scripts/setup-factory-registry.py',
     'scripts/verify-registry.py', 'scripts/check-mcp-integration.py', 'README-FACTORY-REGISTRY.md',
     'scripts/setup-factory-gpu.py', 'scripts/reconcile-install.py',
@@ -178,7 +200,8 @@ def restore(path, previous):
 def health(port,enabled=None):
     with urllib.request.urlopen(f'http://127.0.0.1:{port}/health',timeout=3) as r: body=json.load(r)
     if body.get('ok') is not True or body.get('service')!='maintenance-factory': return False
-    return enabled is None or body.get('shared_gpu_enabled') is enabled
+    if enabled is None: return True  # rollback may restore a pre-cgroup version
+    return body.get('shared_gpu_enabled') is enabled and body.get('factory_cgroup_version')==1 and body.get('factory_cgroup_ready') is True
 
 
 def wait_health(port,enabled=None):
@@ -239,6 +262,15 @@ def main():
     cfg=env(CONTROL/'.maintenance.env')
     original=read_policy(ROOT/POLICY)
     policy=policy_from({**original,'enabled':True})
+    if cfg.get('FACTORY_BACKEND')=='docker' or env(Path('/etc/universal-sandbox/factory.env')).get('FACTORY_BACKEND')=='docker':
+        ensure_cdi(policy,configure=not args.check,install_toolkit=args.install_toolkit)
+        code="import importlib.util,json,sys\nfrom pathlib import Path\nroot=Path.cwd()\nspec=importlib.util.spec_from_file_location('setup_docker',root/'scripts/setup-factory-docker.py')\nm=importlib.util.module_from_spec(spec);spec.loader.exec_module(m)\npolicy=json.loads(sys.argv[1])\nif sys.argv[2]=='check':\n    m.gpu_preflight(m.Broker(m.read_config(),m.STATE),policy)\n    if m.health(int(m.helpers.env(m.FACTORY_ENV)['MAINT_PORT'])).get('shared_gpu_enabled') is not True:raise RuntimeError('Shared GPU not enabled in Factory')\nelse:m.install(gpu_policy=policy)\n"
+        run(['/opt/universal-sandbox/maintenance-venv/bin/python','-c',code,json.dumps(policy),'check' if args.check else 'activate'],cwd=ROOT)
+        if not args.check:
+            old=snapshot(ROOT/POLICY)
+            if old is not None:
+                atomic_write(ROOT/POLICY,(json.dumps(policy,indent=2)+'\n').encode(),mode=old[1],uid=old[2],gid=old[3])
+        return
     if not args.check and active_jobs(cfg.get('FACTORY_STATE','/var/lib/universal-sandbox-factory')):
         raise RuntimeError('Maintenance jobs are active; no changes made')
     ensure_cdi(policy,configure=not args.check,install_toolkit=args.install_toolkit)

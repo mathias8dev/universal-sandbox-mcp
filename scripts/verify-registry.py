@@ -5,6 +5,8 @@ Does not use production OAuth, Podman, GPU, external services, or existing data.
 from __future__ import annotations
 import asyncio
 import contextlib
+import hashlib
+import zipfile
 import json
 import os
 import socket
@@ -88,7 +90,7 @@ async def test_parent(port,host,auth,bad_auth,registry_path):
                 listing=await session.list_tools(); tools={x.name:x for x in listing.tools}
                 expected={'search_mcps','discover_mcp_tools','describe_mcp_tool','check_mcp_health','refresh_mcp_registry',
                     'list_mcp_dependencies','register_external_mcp','unregister_external_mcp','authorize_mcp_tools',
-                    'revoke_mcp_tools','invoke_mcp_read_tool','invoke_mcp_tool'}
+                    'revoke_mcp_tools','invoke_mcp_read_tool','invoke_mcp_tool','list_mcp_versions','export_mcp_source','export_mcp_bundle','import_mcp_bundle','rebuild_mcp_source'}
                 assert expected<=tools.keys(),expected-tools.keys()
                 assert tools['invoke_mcp_tool'].annotations.readOnlyHint is False
                 assert tools['authorize_mcp_tools'].annotations.readOnlyHint is False
@@ -101,6 +103,44 @@ async def test_parent(port,host,auth,bad_auth,registry_path):
                         return None
                     assert not r.isError,(name,r)
                     return r.structuredContent if r.structuredContent is not None else json.loads(r.content[0].text)
+                # Archived disposable fixture source, no production data or secrets.
+                versions=await call('list_mcp_versions',{'name':'source-fixture'})
+                assert len(versions['versions'])==1 and versions['versions'][0]['source_available']
+                rev=versions['versions'][0]['revision']
+                args={'name':'source-fixture','revision':rev}
+                receipt=await call('export_mcp_source',args)
+                path=receipt['url'].split(host,1)[1]
+                # No OAuth token required for an authorized short-lived bearer link.
+                async with httpx.AsyncClient(trust_env=False,headers={'Host':host}) as dl:
+                    response=await dl.get(f'http://127.0.0.1:{port}'+path)
+                    assert response.status_code==200 and response.headers['Cache-Control']=='private, no-store'
+                    assert hashlib.sha256(response.content).hexdigest()==receipt['sha256']
+                    assert response.headers['X-Content-SHA256']==receipt['sha256']
+                    ranged=await dl.get(f'http://127.0.0.1:{port}'+path,headers={'Range':'bytes=0-31'})
+                    assert ranged.status_code==206 and ranged.content==response.content[:32]
+                    head=await dl.head(f'http://127.0.0.1:{port}'+path)
+                    assert head.status_code==200 and int(head.headers['Content-Length'])==len(response.content)
+                    invalid=await dl.get(f'http://127.0.0.1:{port}'+path.rsplit('/',1)[0]+'/'+'x'*43)
+                    assert invalid.status_code==404
+                    wronghost=await dl.get(f'http://127.0.0.1:{port}'+path,headers={'Host':'mcp-fixture.registry-test.invalid'})
+                    assert wronghost.status_code==404
+                    # An unexpired token from another audience cannot mint a download.
+                    rpc={'jsonrpc':'2.0','id':1,'method':'tools/call','params':{'name':'export_mcp_source','arguments':args}}
+                    for h in ({'Host':host},{'Host':host,'Authorization':'Bearer '+bad_auth}):
+                        assert (await dl.post(base,headers=h,json=rpc)).status_code==401
+                    bundle_job=await call('export_mcp_bundle',{**args,'include_image':False})
+                    for attempt in range(100):
+                        result=await call('job_status',{'job_id':bundle_job['job_id']})
+                        if result['status'] not in ('queued','running'):break
+                        await asyncio.sleep(.1)
+                    assert result['status']=='succeeded',result.get('error')
+                    r=result['result'];bundle=await dl.get(f'http://127.0.0.1:{port}'+r['url'].split(host,1)[1])
+                    assert bundle.status_code==200 and hashlib.sha256(bundle.content).hexdigest()==r['sha256']
+                    import io
+                    with zipfile.ZipFile(io.BytesIO(bundle.content)) as z:
+                        assert set(z.namelist())=={'manifest.json','source.zip'}
+                        assert z.read('source.zip')==response.content
+                print('PASS: authenticated source/bundle export, HTTP download, SHA-256, range/HEAD, bad token/host rejection')
                 result=await call('search_mcps',{'query':'fixture'})
                 assert [x['name'] for x in result['mcps']]==['fixture']
                 d=await call('discover_mcp_tools',{'name':'fixture'})
@@ -171,6 +211,13 @@ def main():
         from maintenance import server
         # No Podman, production auth, secret, or existing app is used.
         server.FACTORY.reconcile=lambda:None
+        server.FACTORY.cgroup_delegate=None
+        # Operator fixture explicitly supplies a real source ZIP to the same SourceStore.
+        from maintenance.factory import safe_extract
+        archive=data/'source.zip'
+        with zipfile.ZipFile(archive,'w') as z:z.writestr('Dockerfile','FROM scratch\n')
+        server.FACTORY.sources.capture('source-fixture','a'*16,archive,8000,False,False,
+            lambda a:safe_extract(a,data/'build-fixture'))
         server.FACTORY.save({'fixture':{'published':True,'active':{'revision':'first-test-revision','local_port':cp,
             'probe':{'tools':['ping','increment']}}}})
         server.REGISTRY=MCPRegistry(server.FACTORY,config)
