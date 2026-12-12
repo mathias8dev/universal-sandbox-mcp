@@ -176,7 +176,7 @@ Le compte de service Keycloak `factory-provisioner` dans le realm `maintenance` 
 
 Le MCP principal écrit le code dans `/workspace`. Toute stack capable de produire une image OCI (Python, Node, Java, Go, Rust...) fonctionne si son `Dockerfile` est à la racine du ZIP, son serveur écoute sur `0.0.0.0:<port>` et expose MCP Streamable HTTP à `/mcp`. Le gateway assure l'OAuth externe ; le backend reste privé, ne nécessite pas de jeton OAuth en interne et ne reçoit pas les tokens du client.
 
-1. Créer le projet, par exemple en prenant `maintenance/template/` comme modèle. L'exemple `ping` retourne un message.
+1. Créer le projet, par exemple en prenant `maintenance/template/` comme modèle. Le modèle Python expose `ping` et les outils de fichiers de [mcp-storage](https://github.com/mathias8dev/mcp-storage). Inclure son `requirements.txt` dans le ZIP.
 2. Dans le sandbox principal : `cd /workspace/mon-mcp && zip -r /workspace/mon-mcp.zip . -x '.git/*' '.env' '.env.*' '__pycache__/*'`. Ne pas inclure de secrets.
 3. Appeler `prepare_mcp_upload(name="mon-mcp")` du MCP de maintenance. Il retourne `upload_id` et une URL PUT à usage unique, valide 15 minutes. Transférer directement le fichier depuis le sandbox principal :
 
@@ -184,7 +184,7 @@ Le MCP principal écrit le code dans `/workspace`. Toute stack capable de produi
 curl --fail-with-body --upload-file /workspace/mon-mcp.zip 'URL_PUT_RETOURNEE'
 ```
 
-4. Appeler `deploy_mcp(name="mon-mcp", upload_id_value="ID_RETOURNE", container_port=8000)` ; suivre `job_status(job_id=...)`. Le build peut durer et continue côté serveur même si la requête MCP se termine.
+4. Appeler `deploy_mcp(name="mon-mcp", upload_id_value="ID_RETOURNE", container_port=8000, persistent_data=true)` ; suivre `job_status(job_id=...)`. Le build peut durer et continue côté serveur même si la requête MCP se termine.
 5. En cas de succès, le résultat fournit `https://mcp-mon-mcp.example.com/mcp` et le client OAuth `factory-mon-mcp`. Le résultat `public_check.verified` indique si le superviseur a effectivement vérifié DNS/TLS, métadonnées et challenge OAuth via l'URL publique ; sinon, diagnostiquer le tunnel. Le proxy a testé `initialize`, `notifications/initialized` et `tools/list` du nouveau conteneur et créé son client OAuth (PKCE S256, audience exacte du MCP). Les secrets du client sont récupérables par l'opérateur local seulement :
 
 ```bash
@@ -194,6 +194,16 @@ sudo cat /var/lib/universal-sandbox-factory/credentials/mon-mcp.json
 Ajouter ce nouveau MCP dans les plugins ChatGPT avec ses propres identifiants OAuth et le compte `maintenance-owner`. La V3 ne tente pas de modifier automatiquement les plugins ou permissions de ChatGPT. Une fois le plugin connecté, les outils de ce serveur enfant peuvent être utilisés directement.
 
 6. Pour redéployer, refaire les étapes 1–4 avec le **même nom**. Le nouveau conteneur est construit et testé avant la bascule. L'URL et le client OAuth restent identiques. `rollback_mcp` réactive la dernière révision réussie. En mode sans volume persistant, les requêtes en cours ou sessions stateful peuvent tout de même être interrompues à la bascule.
+
+### Stockage du modèle Python
+
+Le modèle conserve le catalogue SQLite et les fichiers dans `/data/storage`. Utiliser `persistent_data=true` dès le premier déploiement et conserver ce réglage aux mises à jour. Sans volume, la suppression du conteneur supprime aussi son catalogue local, même si les objets sont sur B2. Le modèle fonctionne sans serveur de stockage supplémentaire. Les applications existantes ne changent pas avant leur intégration et leur redéploiement explicites.
+
+Les utilisateurs autorisés à utiliser ce MCP partagent le même espace et peuvent y supprimer des fichiers. Pour un accès en lecture seule, limiter les permissions du modèle à `Permission.READ`. Les outils conservent le périmètre OAuth `factory:use`. Choisir un espace distinct par application. Le nom par défaut est la première composante de `PUBLIC_HOST`, par exemple `mcp-mon-mcp`. Garder ce nom stable ou définir `MCP_STORAGE_NAMESPACE` avant la première écriture.
+
+En mode local, aucun secret de stockage n’est requis. Pour activer B2, renseigner dans l’environnement privé de l’application `MCP_STORAGE_B2_BUCKET_NAME`, `MCP_STORAGE_B2_REGION`, `MCP_STORAGE_B2_ENDPOINT`, `MCP_STORAGE_B2_KEY_ID` et `MCP_STORAGE_B2_APPLICATION_KEY`. Utiliser des clés limitées à l’espace concerné. Le stockage existant ne migre pas automatiquement. Le cache local est désactivé par défaut et sa taille se règle en octets avec `MCP_STORAGE_CACHE_BYTES`. Pour plusieurs instances avec stockage partagé, définir `MCP_STORAGE_DATABASE_URL` vers PostgreSQL dès l’initialisation. Ne jamais placer ces valeurs dans le ZIP.
+
+Les productions volumineuses passent par `storage.save(chemin, fichier_binaire)` dans le code applicatif. Pour un lien direct signé, utiliser `Compression.NONE` dès le premier enregistrement sur B2. Les outils MCP limitent les envois directs à 256 Kio et permettent le téléchargement par morceaux. Prévoir une tâche d’administration séparée avec la permission `MANAGE` pour la collecte des objets sans référence et les sauvegardes. Voir le [guide des opérations](https://github.com/mathias8dev/mcp-storage#capacity-and-recovery).
 
 **Données persistantes optionnelles** : `deploy_mcp(..., persistent_data=true)` monte un volume dédié au nom de l'application sur `/data`. L'ancienne version est arrêtée avant le démarrage de la candidate pour éviter les écritures concurrentes ; il y a donc une interruption. Le rollback concerne l'image et le routage, pas les migrations de schéma ni les données. Prévoir des sauvegardes applicatives. Les paramètres privés peuvent être placés par l'opérateur dans `/var/lib/universal-sandbox-factory/runtime-env/<nom>.env`, propriétaire `sandbox-deploy`, permissions `0600`. Ils sont passés seulement au conteneur de ce nom, pas à l'étape de build ; le code applicatif a accès à ses propres secrets, ne les journalisez pas.
 

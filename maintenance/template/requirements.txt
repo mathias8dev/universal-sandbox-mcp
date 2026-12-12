@@ -1,0 +1,1 @@
+mcp-storage[mcp,postgres] @ https://github.com/mathias8dev/mcp-storage/archive/8e9585979214168a40add1bbaa49e9bfc98ff936.zip#sha256=8e12c37606a603a675488bf52e70d17ddc69379e548220cc9d6babe0e1f3163a
