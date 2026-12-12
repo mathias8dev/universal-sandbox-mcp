@@ -1,14 +1,16 @@
 from __future__ import annotations
 from contextlib import asynccontextmanager
-import os, shlex, asyncio
+import os, shlex, asyncio, base64, hashlib, hmac, json, mimetypes, re
+from pathlib import PurePosixPath
+from typing import Annotated, Literal
 from urllib.parse import urlparse
 import httpx
 from fastapi import FastAPI, Request, HTTPException
 from fastapi.responses import JSONResponse, StreamingResponse
 from mcp.server.fastmcp import FastMCP, Image
 from mcp.server.transport_security import TransportSecuritySettings
-from mcp.types import ToolAnnotations
-from security import SCOPE, TokenValidator, issue_capability, check_capability
+from mcp.types import ToolAnnotations, CallToolResult, TextContent, ResourceLink, EmbeddedResource, BlobResourceContents
+from security import SCOPE, TokenValidator, issue_capability, check_capability, capability_claims
 
 BASE=os.environ['PUBLIC_BASE_URL'].rstrip('/')
 ISSUER=os.environ['OIDC_ISSUER'].rstrip('/')
@@ -190,13 +192,73 @@ async def read_image(path:str)->Image:
                 if limit and len(data)>limit: raise ValueError('Image grew beyond preview limit')
     return Image(data=bytes(data),format=formats[ext])
 
+# Native MCP resources require a complete Base64 JSON response. Keep memory
+# bounded independently of the unbounded HTTP streaming artifact route.
+# No new MCP tools, no host storage API, no credential forwarding.
+MCP_RESOURCE_MAX=8*1024**2
+MCP_EMBEDDED_MAX=2*1024**2
+MCP_BINARY_SLOTS=asyncio.Semaphore(2)
+
+async def inspect_artifact_bytes(path:str,size:int,*,collect_limit:int|None=None,expected_sha256:str|None=None):
+    if type(size) is not int or size<0: raise ValueError('Invalid artifact size')
+    if collect_limit is not None and size>collect_limit:
+        raise ValueError('Native MCP binary response exceeds limit; use the streaming HTTPS artifact link')
+    digest=hashlib.sha256(); count=0
+    data=bytearray() if collect_limit is not None else None
+    async with MCP_BINARY_SLOTS:
+        async with httpx.AsyncClient(timeout=timeout_for('GATEWAY_TRANSFER_TIMEOUT'),headers=RUNNER_HEADERS,trust_env=False) as client:
+            async with client.stream('GET',RUNNER+'/file',params={'path':path},headers={'Accept-Encoding':'identity'}) as response:
+                if response.status_code!=200: raise ValueError('Artifact unavailable')
+                if response.headers.get('content-encoding','identity').lower() not in ('identity',''):
+                    raise ValueError('Encoded runner response refused')
+                if 'content-length' in response.headers and int(response.headers['content-length'])!=size:
+                    raise ValueError('Artifact size changed')
+                async for chunk in response.aiter_raw():
+                    count+=len(chunk)
+                    if count>size or (collect_limit is not None and count>collect_limit): raise ValueError('Artifact size changed or exceeds limit')
+                    digest.update(chunk)
+                    if data is not None: data.extend(chunk)
+    sha=digest.hexdigest()
+    if count!=size: raise ValueError('Incomplete artifact response')
+    if expected_sha256 is not None and not hmac.compare_digest(sha,expected_sha256): raise ValueError('Artifact SHA-256 mismatch; source may have changed')
+    return sha,bytes(data) if data is not None else None
+
+@mcp.resource(BASE+'/artifacts/{token}',name='Published workspace artifact',mime_type='application/octet-stream')
+async def read_published_artifact(token:str)->bytes:
+    """Resolve an explicitly published, integrity-bound resource. No workspace enumeration."""
+    claims=capability_claims(KEY,token,'download')
+    if 'sha256' not in claims: raise ValueError('Publish again in native resource mode')
+    _,data=await inspect_artifact_bytes(claims['path'],claims['size'],collect_limit=MCP_RESOURCE_MAX,expected_sha256=claims['sha256'])
+    return data
+
 @mcp.tool(meta=META,annotations=NET)
-async def publish_artifact(path:str,ttl_seconds:int=900)->dict:
-    """Create an expiring HTTPS download link for a workspace file. Anyone holding the link can access that file until expiry; share intentionally."""
+async def publish_artifact(path:str,ttl_seconds:int=900,mode:Literal['https','resource','embedded']='https',expected_sha256:str|None=None)->Annotated[CallToolResult,dict]:
+    """Publish a workspace file. Default https preserves the existing signed-link behavior. Use resource for a genuine MCP resource_link with verified size/SHA-256 and a streaming HTTPS URI; MCP resources/read is bounded to 8 MiB. Use embedded for binary MCP content up to 2 MiB. For larger files the host must support fetching the HTTPS link directly. A successful export is NOT a saved ChatGPT Library file. Verify the actual Library readback before removing any source. Anyone holding the signed link can download until expiry; share intentionally."""
+    if mode not in ('https','resource','embedded'): raise ValueError('Unsupported export mode')
+    if expected_sha256 is not None:
+        if not re.fullmatch(r'[a-fA-F0-9]{64}',expected_sha256): raise ValueError('Invalid expected SHA-256')
+        expected_sha256=expected_sha256.lower()
     info=await call('file_info',path=path)
     if not info['is_file']: raise ValueError('Publish a file, not a directory (zip it first)')
-    token=issue_capability(KEY,'download',info['path'],ttl_seconds)
-    return dict(info,url=BASE+'/artifacts/'+token,expires_in=ttl_seconds)
+    # Keep default legacy shape/semantics when no digest is requested.
+    if mode=='https' and expected_sha256 is None:
+        token=issue_capability(KEY,'download',info['path'],ttl_seconds)
+        result=dict(info,url=BASE+'/artifacts/'+token,expires_in=ttl_seconds)
+        return CallToolResult(content=[TextContent(type='text',text=json.dumps(result,ensure_ascii=False))],structuredContent=result)
+    sha,data=await inspect_artifact_bytes(info['path'],info['size'],collect_limit=MCP_EMBEDDED_MAX if mode=='embedded' else None,expected_sha256=expected_sha256)
+    token=issue_capability(KEY,'download',info['path'],ttl_seconds,sha256=sha,size=info['size'])
+    url=BASE+'/artifacts/'+token
+    name=PurePosixPath(info['path']).name
+    mime=mimetypes.guess_type(name)[0] or 'application/octet-stream'
+    result=dict(info,url=url,expires_in=ttl_seconds,filename=name,mime_type=mime,sha256=sha,mode=mode,
+                native_read_max_bytes=MCP_RESOURCE_MAX,native_read_available=info['size']<=MCP_RESOURCE_MAX,
+                library_saved=False)
+    content=[TextContent(type='text',text=json.dumps(result,ensure_ascii=False))]
+    if mode=='resource':
+        content.insert(0,ResourceLink(type='resource_link',uri=url,name=name,mimeType=mime,size=info['size'],description='Published original bytes; verify the SHA-256 in the tool receipt'))
+    elif mode=='embedded':
+        content.insert(0,EmbeddedResource(type='resource',resource=BlobResourceContents(uri=url,mimeType=mime,blob=base64.b64encode(data).decode('ascii'))))
+    return CallToolResult(content=content,structuredContent=result)
 
 @mcp.tool(meta=META,annotations=NET)
 async def create_upload_url(path:str,ttl_seconds:int=900)->dict:
@@ -231,26 +293,50 @@ def resource_metadata():
 @app.get('/health')
 def health(): return {'ok':True,'mcp':RESOURCE}
 
-@app.get('/artifacts/{token}')
-async def artifact(token:str):
-    try: path=check_capability(KEY,token,'download')
+@app.api_route('/artifacts/{token}',methods=['GET','HEAD'])
+async def artifact(token:str,request:Request):
+    try: claims=capability_claims(KEY,token,'download'); path=claims['path']
     except ValueError as e: raise HTTPException(403,str(e)) from e
+    # Reuse the runner's FileResponse range support. Never forward cookies,
+    # client authentication, arbitrary headers, or a request-controlled URL.
+    incoming={'Accept-Encoding':'identity'}
+    rng=request.headers.get('range')
+    if rng is not None:
+        if len(rng)>100 or not re.fullmatch(r'bytes=(?:[0-9]{1,20}-[0-9]{0,20}|-[0-9]{1,20})',rng):
+            raise HTTPException(416,'Only one byte range is supported')
+        incoming['Range']=rng
+        if len(request.headers.get('if-range',''))<=256 and 'if-range' in request.headers: incoming['If-Range']=request.headers['if-range']
     client=httpx.AsyncClient(timeout=timeout_for('GATEWAY_TRANSFER_TIMEOUT'),headers=RUNNER_HEADERS,trust_env=False)
     try:
-        response=await client.send(client.build_request('GET',RUNNER+'/file',params={'path':path}),stream=True)
+        # GET the headers even for HEAD; close the upstream stream without
+        # reading the body. Older runner versions have no HEAD handler.
+        response=await client.send(client.build_request('GET',RUNNER+'/file',params={'path':path},headers=incoming),stream=True)
     except Exception:
         await client.aclose(); raise HTTPException(502,'Sandbox unavailable')
-    if response.is_error:
-        await response.aclose(); await client.aclose(); raise HTTPException(response.status_code,'Artifact unavailable')
+    headers={'Cache-Control':'private, no-store','X-Content-Type-Options':'nosniff','Referrer-Policy':'no-referrer'}
+    if response.status_code not in (200,206):
+        status=response.status_code if 400<=response.status_code<=599 else 502
+        if status==416 and 'content-range' in response.headers: headers['content-range']=response.headers['content-range']
+        await response.aclose(); await client.aclose()
+        raise HTTPException(status,'Artifact unavailable',headers=headers)
+    if response.headers.get('content-encoding','identity').lower() not in ('identity',''):
+        await response.aclose(); await client.aclose(); raise HTTPException(502,'Encoded runner response refused')
+    if 'size' in claims:
+        # Fail closed on obvious source changes. The digest is that of the
+        # published bytes; clients still must verify the complete readback.
+        actual=response.headers.get('content-length') if response.status_code==200 else response.headers.get('content-range','').rsplit('/',1)[-1]
+        if actual!=str(claims['size']):
+            await response.aclose(); await client.aclose(); raise HTTPException(409,'Artifact size changed since publication')
+        headers['X-Content-SHA256']=claims['sha256']
+    for key in ('content-disposition','content-length','content-range','accept-ranges','etag','last-modified'):
+        if key in response.headers: headers[key]=response.headers[key]
     async def stream():
         try:
-            async for chunk in response.aiter_raw(): yield chunk
+            if request.method!='HEAD':
+                async for chunk in response.aiter_raw(): yield chunk
         finally:
             await response.aclose(); await client.aclose()
-    headers={'Cache-Control':'private, no-store','X-Content-Type-Options':'nosniff','Referrer-Policy':'no-referrer'}
-    for key in ('content-disposition','content-length'):
-        if key in response.headers: headers[key]=response.headers[key]
-    return StreamingResponse(stream(),media_type='application/octet-stream',headers=headers)
+    return StreamingResponse(stream(),status_code=response.status_code,media_type='application/octet-stream',headers=headers)
 
 @app.put('/uploads/{token}')
 async def upload(token:str,request:Request):

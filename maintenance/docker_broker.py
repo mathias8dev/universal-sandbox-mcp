@@ -383,7 +383,7 @@ class Handler(socketserver.StreamRequestHandler):
         broker=self.server.broker
         uid=struct.unpack('3i',self.request.getsockopt(socket.SOL_SOCKET,socket.SO_PEERCRED,12))[1]
         if uid not in (0,self.server.allowed_uid):return
-        with tempfile.TemporaryFile(dir=broker.state) as body,tempfile.TemporaryFile(dir=broker.state) as out,tempfile.TemporaryFile(dir=broker.state) as err:
+        with tempfile.TemporaryFile(dir=broker.state, buffering=0) as body,tempfile.TemporaryFile(dir=broker.state) as out,tempfile.TemporaryFile(dir=broker.state) as err:
             rc=125
             try:
                 raw=self.rfile.readline(HEADER_LIMIT+1)

@@ -264,6 +264,57 @@ async def lifespan(app):
 
 app=FastAPI(lifespan=lifespan,docs_url=None,redoc_url=None,openapi_url=None)
 
+async def file_bridge_download(req:Request, active, host):
+    from urllib.parse import quote
+    path=req.url.path
+    # Deny path traversal, queries, arbitrary methods, and arbitrary port targets.
+    m=re.fullmatch(r'/download/([0-9a-f]{48})/([0-9]{1,12})/([0-9a-f]{64})/([A-Za-z0-9._ -]{1,160})',path)
+    if (req.method not in ('GET','HEAD','OPTIONS') or req.url.query or not m
+            or m.group(4) in ('.','..')):
+        return JSONResponse({'error':'not_found'},404)
+    port=active.get('local_port')
+    if type(port) is not int or not 1<=port<=65535:
+        return JSONResponse({'error':'child_unavailable'},502)
+    if req.method=='OPTIONS':
+        # Preflight reveals no file bytes or existence. Actual GET/HEAD requires
+        # the bridge's signed, unexpired capability.
+        from starlette.responses import Response
+        return Response(status_code=204,headers={'Access-Control-Allow-Origin':'*',
+            'Access-Control-Allow-Methods':'GET,HEAD,OPTIONS',
+            'Access-Control-Allow-Headers':'Range','Cache-Control':'no-store'})
+    headers={'Host':host,'Accept-Encoding':'identity'}
+    if 'range' in req.headers:
+        value=req.headers['range']
+        if not re.fullmatch(r'bytes=[0-9]{1,20}-[0-9]{0,20}',value):
+            return JSONResponse({'error':'unsupported_range'},416)
+        headers['Range']=value
+    # Do not log capability URLs; do not forward user tokens/cookies.
+    logging.getLogger('httpx').setLevel(logging.WARNING)
+    logging.getLogger('httpcore').setLevel(logging.WARNING)
+    client=httpx.AsyncClient(timeout=httpx.Timeout(60,connect=10),trust_env=False,follow_redirects=False)
+    try:
+        response=await client.send(client.build_request(req.method,
+            f'http://127.0.0.1:{port}'+quote(path,safe='/'),headers=headers),stream=True)
+    except Exception:
+        await client.aclose()
+        return JSONResponse({'error':'child_unavailable'},502)
+    if response.status_code not in (200,206,404,416):
+        await response.aclose();await client.aclose()
+        return JSONResponse({'error':'child_unavailable'},502)
+    allowed={'content-type','content-length','content-range','content-disposition',
+        'accept-ranges','x-content-sha256','x-content-type-options',
+        'access-control-allow-origin','access-control-expose-headers'}
+    out={k:v for k,v in response.headers.items() if k.lower() in allowed}
+    out.update({'Cache-Control':'private, no-store','Referrer-Policy':'no-referrer',
+        'X-Content-Type-Options':'nosniff','X-Accel-Buffering':'no'})
+    async def stream():
+        try:
+            if req.method!='HEAD':
+                async for chunk in response.aiter_raw():yield chunk
+        finally:
+            await response.aclose();await client.aclose()
+    return StreamingResponse(stream(),status_code=response.status_code,headers=out)
+
 @app.middleware('http')
 async def route(req:Request,call_next):
     host=req.headers.get('host','').lower().split(':')[0]; path=req.url.path
@@ -276,15 +327,34 @@ async def route(req:Request,call_next):
     try: active=FACTORY.lookup(name)
     except (ValueError,KeyError): active=None
     if not active: return JSONResponse({'error':'not_found'},404)
+    # BEGIN FILE BRIDGE CAPABILITY DOWNLOAD V1
+    # Only this explicitly approved bridge may use signed download paths.
+    # The backend validates the HMAC, expiry, transfer ID and filename.
+    # The OAuth gate for /mcp is unchanged. No arbitrary child routes.
+    if name == 'file-bridge' and path.startswith('/download/'):
+        return await file_bridge_download(req, active, host)
     if path in ('/.well-known/oauth-protected-resource','/.well-known/oauth-protected-resource/mcp') and req.method=='GET': return JSONResponse(metadata(host,FACTORY_SCOPE))
     if path!='/mcp' or req.method not in ('GET','POST','DELETE'): return JSONResponse({'error':'not_found'},404)
     if not await authorized(req,host,'factory-'+name,FACTORY_SCOPE): return unauthorized(host,FACTORY_SCOPE)
     # The backend is private. Strip the user token and never proxy arbitrary hosts/paths.
     allowed={'accept','content-type','mcp-session-id','mcp-protocol-version','last-event-id'}
     headers={k:v for k,v in req.headers.items() if k.lower() in allowed}; headers['Host']=host
+    # FILE BRIDGE BOUNDED JSON-RPC BODY V1
+    # The existing stdlib HTTP child requires Content-Length. Buffer only its
+    # small authenticated MCP JSON request, never binary download bodies.
+    if name=='file-bridge':
+        buf=bytearray()
+        if req.method=='POST':
+            async for chunk in req.stream():
+                if len(buf)+len(chunk)>128*1024:
+                    return JSONResponse({'error':'request_too_large'},413)
+                buf.extend(chunk)
+        body=bytes(buf)
+    else:
+        body=req.stream()
     client=httpx.AsyncClient(timeout=httpx.Timeout(None,connect=10),trust_env=False)
     try:
-        response=await client.send(client.build_request(req.method,f'http://127.0.0.1:{active["local_port"]}/mcp',headers=headers,content=req.stream()),stream=True)
+        response=await client.send(client.build_request(req.method,f'http://127.0.0.1:{active["local_port"]}/mcp',headers=headers,content=body),stream=True)
     except Exception:
         await client.aclose(); return JSONResponse({'error':'child_unavailable'},502)
     async def stream():

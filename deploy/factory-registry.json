@@ -1,6 +1,17 @@
 {
   "version": 1,
   "timeout_seconds": 120,
-  "external": {},
-  "dependencies": {}
+  "external": {
+    "content-creation-studio": {
+      "url_file": "content-creation-studio.url",
+      "revision": "0.7.1",
+      "description": "Content Creation Studio: existing media library, transcription, render and export"
+    }
+  },
+  "dependencies": {
+    "content-creation-studio": [
+      "stable-audio",
+      "audio-intelligence"
+    ]
+  }
 }

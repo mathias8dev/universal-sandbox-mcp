@@ -22,7 +22,8 @@ run = "docker compose -f compose.yml -f compose.kvm.yml --profile tunnel up -d -
 [tasks.kvm-logs]
 run = "docker compose -f compose.yml -f compose.kvm.yml logs -f --tail=100 runner"
 [tasks.kvm-console]
-run = "docker compose -f compose.yml -f compose.kvm.yml exec runner socat - UNIX-CONNECT:/vm/console.sock"
+raw = true
+run = "docker compose -f compose.yml -f compose.kvm.yml exec runner socat STDIO,raw,echo=0,escape=0x1d UNIX-CONNECT:/vm/console.sock"
 [tasks.kvm-down]
 run = "docker compose -f compose.yml -f compose.kvm.yml down"
 
