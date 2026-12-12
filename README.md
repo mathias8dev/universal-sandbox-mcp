@@ -54,7 +54,7 @@ Les tests automatisés couvrent la génération de configuration, le setup simul
 
 ### Architecture et utilisation
 
-Cette version conserve les 25 outils et modes Docker / GPU / KVM de la V2 (voir `README-v2.md`) et ajoute un **second MCP indépendant** capable d'administrer la stack principale et de construire, tester, publier et redéployer des MCP enfants. La V3 contient 16 outils de maintenance/fabrique en plus des 25 de la V2. Les endpoints enfants sont stables et protégés par OAuth.
+Cette version conserve les outils et modes Docker / GPU / KVM de la V2 (voir `README-v2.md`) et ajoute un **second MCP indépendant** capable d'administrer la stack principale et de construire, tester, publier et redéployer des MCP enfants. La V3 contient 16 outils de maintenance/fabrique en plus des outils du sandbox principal. Les endpoints enfants sont stables et protégés par OAuth.
 
 ## Architecture
 

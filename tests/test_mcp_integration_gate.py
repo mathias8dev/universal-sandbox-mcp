@@ -23,7 +23,9 @@ def test_source_inventory_and_annotations(realm,filename,count):
                     ann=next(k.value for k in dec.keywords if k.arg=='annotations')
                     actual[node.name]=ast.unparse(ann) in ('READ','REGISTRY_READ')
     assert len(actual)==count
-    assert {k for k,v in actual.items() if v}==m.READ[realm]
+    # The SDK registers the opener. test_gateway exercises its real tool inventory.
+    sdk_tools = {'open_file_manager'} if realm == 'sandbox' else set()
+    assert {k for k,v in actual.items() if v} == m.READ[realm] - sdk_tools
     assert {k for k,v in actual.items() if not v}==m.WRITE[realm]
     m.assert_inventory(tools(realm),realm)
 
@@ -37,6 +39,33 @@ def test_gate_rejects_bad_tool_inventory(fault):
     elif fault=='no_description': values[0]['description']=''
     else: values[0]['name']=[]
     with pytest.raises(m.CheckError): m.assert_inventory(values,'sandbox')
+
+
+def test_optional_cloud_file_inventory():
+    cloud = [
+        {'name': name, 'description': 'Cloud file tool', 'inputSchema': {'type': 'object'},
+         'annotations': {'readOnlyHint': name in m.SANDBOX_CLOUD_READ}}
+        for name in sorted(m.SANDBOX_CLOUD_READ | m.SANDBOX_CLOUD_WRITE)
+    ]
+    m.assert_inventory(tools('sandbox') + cloud, 'sandbox')
+    with pytest.raises(m.CheckError, match='Incomplete cloud'):
+        m.assert_inventory(tools('sandbox') + cloud[:1], 'sandbox')
+
+
+def test_sandbox_read_gate_with_packaged_explorer():
+    class Session:
+        def call(self, name, args):
+            return {
+                'list_files': {'entries': [], 'total': 0},
+                'open_file_manager': {'sources': [{
+                    'id': 'local', 'kind': 'files', 'available': True, 'list_tool': 'list_files',
+                    'read_tool': 'read_file', 'download_tool': 'publish_artifact',
+                }]},
+                'system_info': {'job_id': 'test', 'state': 'succeeded', 'exit_code': 0,
+                                'stdout': {'data': 'System info'}},
+            }[name]
+
+    m.check_read(Session(), 'sandbox')
 
 
 def test_protocol_real_gate_pagination_and_call(monkeypatch):

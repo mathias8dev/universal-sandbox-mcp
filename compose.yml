@@ -51,6 +51,13 @@ services:
       RUNNER_CONNECT_TIMEOUT: ${RUNNER_CONNECT_TIMEOUT:-10}
       RUNNER_TOKEN: ${RUNNER_TOKEN:?run scripts/setup.py or scripts/upgrade.py}
       RUNNER_URL: http://runner:8001
+      UNIVERSAL_SANDBOX_B2_BUCKET_NAME: ${UNIVERSAL_SANDBOX_B2_BUCKET_NAME:-}
+      UNIVERSAL_SANDBOX_B2_REGION: ${UNIVERSAL_SANDBOX_B2_REGION:-}
+      UNIVERSAL_SANDBOX_B2_ENDPOINT: ${UNIVERSAL_SANDBOX_B2_ENDPOINT:-}
+      UNIVERSAL_SANDBOX_B2_KEY_ID: ${UNIVERSAL_SANDBOX_B2_KEY_ID:-}
+      UNIVERSAL_SANDBOX_B2_APPLICATION_KEY: ${UNIVERSAL_SANDBOX_B2_APPLICATION_KEY:-}
+    volumes:
+      - cloud-catalog:/data/storage
     networks: [control, edge]
     ports: ['127.0.0.1:${MCP_PORT:-18765}:8000']
     security_opt: [no-new-privileges:true]
@@ -112,6 +119,7 @@ volumes:
   runner-state:
   runner-home:
   runner-python:
+  cloud-catalog:
   auth-db:
 networks:
   control:

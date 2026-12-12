@@ -3,3 +3,4 @@ fastapi>=0.115,<1
 uvicorn>=0.34,<1
 httpx>=0.28,<1
 PyJWT[crypto]>=2.10,<3
+mcp-storage @ https://github.com/mathias8dev/mcp-storage/archive/00e5b31f30fe48bb9a660ca4834b183ea7c2b021.zip#sha256=dcbfb664282a52f357e1cea43909ed67f3ae45a73b72f98c0670dea57c260ae1

@@ -1,7 +1,7 @@
 from __future__ import annotations
-from contextlib import asynccontextmanager
+from contextlib import asynccontextmanager, ExitStack
 import os, shlex, asyncio, base64, hashlib, hmac, json, mimetypes, re
-from pathlib import PurePosixPath
+from pathlib import Path, PurePosixPath
 from typing import Annotated, Literal
 from urllib.parse import urlparse
 import httpx
@@ -9,7 +9,12 @@ from fastapi import FastAPI, Request, HTTPException
 from fastapi.responses import JSONResponse, StreamingResponse
 from mcp.server.fastmcp import FastMCP, Image
 from mcp.server.transport_security import TransportSecuritySettings
+from mcp.server.fastmcp.exceptions import ToolError
+from mcp_storage import StorageError
+from mcp_storage.file_manager import CatalogSource, FileCopy, FileSource, register_file_manager
 from mcp.types import ToolAnnotations, CallToolResult, TextContent, ResourceLink, EmbeddedResource, BlobResourceContents
+from cloud_copy import CloudCopies, RunnerFiles, SourceUnavailable
+from cloud_files import register_cloud_files
 from security import SCOPE, TokenValidator, issue_capability, check_capability, capability_claims
 
 BASE=os.environ['PUBLIC_BASE_URL'].rstrip('/')
@@ -52,6 +57,13 @@ async def call(operation:str, **arguments):
             if r.is_error: raise RuntimeError('Sandbox: '+r.text)
             return r.json()
     except httpx.RequestError as e: raise RuntimeError('Execution service unavailable: '+str(e)) from e
+
+def structured_file_result(data: dict) -> CallToolResult:
+    return CallToolResult(
+        content=[TextContent(type='text', text=json.dumps(data, ensure_ascii=False))],
+        structuredContent=data,
+    )
+
 
 @mcp.tool(meta=META,annotations=SHELL)
 async def execute_command(command:str,cwd:str='.',wait_seconds:float=5,env:dict[str,str]|None=None)->dict:
@@ -119,14 +131,14 @@ async def create_workspace(name:str)->dict:
     return await call('create_workspace',name=name)
 
 @mcp.tool(meta=META,annotations=READ)
-async def list_files(path:str='.',offset:int=0,limit:int=200)->dict:
+async def list_files(path:str='.',offset:int=0,limit:int=200)->CallToolResult:
     """List files and directories within /workspace, including hidden files. limit=0 requests all."""
-    return await call('list_files',path=path,offset=offset,limit=limit)
+    return structured_file_result(await call('list_files',path=path,offset=offset,limit=limit))
 
 @mcp.tool(meta=META,annotations=READ)
-async def read_file(path:str,offset:int=0,limit:int=16384,encoding:str='text')->dict:
+async def read_file(path:str,offset:int=0,limit:int=16384,encoding:str='text')->CallToolResult:
     """Read a workspace file by byte range; encoding=text or base64. Use next_offset to continue reading, or limit=0 to request the entire remainder."""
-    return await call('read_file',path=path,offset=offset,limit=limit,encoding=encoding)
+    return structured_file_result(await call('read_file',path=path,offset=offset,limit=limit,encoding=encoding))
 
 @mcp.tool(meta=META,annotations=SHELL)
 async def write_file(path:str,data:str,encoding:str='text',append:bool=False)->dict:
@@ -266,9 +278,74 @@ async def create_upload_url(path:str,ttl_seconds:int=900)->dict:
     if not path or path=='.': raise ValueError('File path required')
     return {'url':BASE+'/uploads/'+issue_capability(KEY,'upload',path,ttl_seconds),'method':'PUT','expires_in':ttl_seconds}
 
+CLOUD_ROOT = Path('/data/storage')
+CLOUD_STORAGE = register_cloud_files(mcp, CLOUD_ROOT, META)
+CLOUD_COPIES = CloudCopies(
+    CLOUD_STORAGE.root, CLOUD_STORAGE.writer,
+    RunnerFiles(RUNNER, RUNNER_HEADERS, timeout_for('GATEWAY_TRANSFER_TIMEOUT')),
+) if CLOUD_STORAGE is not None else None
+
+
+async def copy_workspace_file_to_cloud(path: str) -> CallToolResult:
+    """Queue an explicit copy of one /workspace file into Cloud at the same relative path."""
+    if CLOUD_COPIES is None:
+        raise ToolError('Cloud storage is unavailable')
+    try:
+        result = await asyncio.to_thread(CLOUD_COPIES.submit, path)
+    except (SourceUnavailable, StorageError) as exc:
+        raise ToolError(str(exc)) from None
+    except Exception:
+        raise ToolError('Could not start the workspace copy') from None
+    return structured_file_result(result.payload())
+
+
+async def cloud_copy_status(path: str) -> CallToolResult:
+    """Read the status of the latest Cloud copy request for this workspace path."""
+    if CLOUD_COPIES is None:
+        raise ToolError('Cloud storage is unavailable')
+    try:
+        result = await asyncio.to_thread(CLOUD_COPIES.status, path)
+    except StorageError as exc:
+        raise ToolError(str(exc)) from None
+    except Exception:
+        raise ToolError('Could not read the workspace copy status') from None
+    return structured_file_result(result.payload())
+
+
+if CLOUD_COPIES is not None:
+    mcp.add_tool(copy_workspace_file_to_cloud, meta=META, annotations=NET)
+    mcp.add_tool(cloud_copy_status, meta=META, annotations=READ)
+
+register_file_manager(
+    mcp,
+    prefix='',
+    title='Universal Sandbox files',
+    meta=META,
+    sources=[
+        FileSource(
+            'local', 'Local', list_tool=list_files.__name__, read_tool=read_file.__name__,
+            download_tool=publish_artifact.__name__, root_label='/workspace',
+            download_args={'ttl_seconds': 300, 'mode': 'https'},
+        ),
+        CatalogSource(
+            'cloud', 'Cloud', root_label='Backblaze B2',
+            unavailable='Cloud files appear here once Backblaze B2 is configured for this sandbox.',
+        ),
+    ],
+    copies=[FileCopy('local', 'cloud', copy_workspace_file_to_cloud.__name__, cloud_copy_status.__name__)],
+)
+
+
 @asynccontextmanager
 async def lifespan(app):
-    async with mcp.session_manager.run(): yield
+    with ExitStack() as services:
+        if CLOUD_STORAGE is not None:
+            services.callback(CLOUD_STORAGE.close)
+            services.enter_context(CLOUD_STORAGE.writer.admin.periodic_cleanup())
+        if CLOUD_COPIES is not None:
+            services.enter_context(CLOUD_COPIES.worker())
+        async with mcp.session_manager.run():
+            yield
 
 app=FastAPI(title='Universal Sandbox MCP',lifespan=lifespan,docs_url=None,redoc_url=None,openapi_url=None)
 

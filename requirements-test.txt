@@ -1,8 +1,6 @@
 pytest>=8,<10
-fastapi>=0.115,<1
-httpx>=0.28,<1
-PyJWT[crypto]>=2.10,<3
 PyYAML>=6,<7
 jsonschema>=4.20,<5
 
--r maintenance/template/requirements.txt
+-r gateway/requirements.txt
+mcp-storage[direct,postgres]

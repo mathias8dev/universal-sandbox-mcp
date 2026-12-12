@@ -1,0 +1,7 @@
+**
+!Dockerfile
+!requirements.txt
+!app.py
+!security.py
+!cloud_files.py
+!cloud_copy.py

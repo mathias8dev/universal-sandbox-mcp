@@ -227,6 +227,7 @@ Le script vérifie la santé, le refus des appels anonymes, les métadonnées et
 | `close_terminal` | Fermeture de session |
 | `create_workspace` | Répertoire de projet (pas une frontière de sécurité) |
 | `list_files` | Exploration paginée |
+| `open_file_manager` | Ouvre l’explorateur Local et Cloud dans ChatGPT |
 | `read_file` | Lecture texte/base64 paginée |
 | `write_file` | Création/écrasement/ajout de texte ou binaire |
 | `remove_file` | Suppression, éventuellement récursive |
@@ -259,6 +260,54 @@ curl --fail -T ./input.bin 'URL_SIGNEE_RENVOYEE_PAR_MCP'
 
 Les liens sont des capacités d'accès par possession du lien : toute personne qui le détient peut lire ou écrire le fichier concerné jusqu'à l'expiration. Durée par défaut 15 min, réglable de 1 seconde au maximum défini par `MAX_ARTIFACT_TTL` (24 h par défaut, maximum désactivable). Un lien d'upload peut écraser le même fichier durant sa validité. Pour des fichiers volumineux, les limites du proxy Cloudflare et le disque de l'hôte restent applicables ; les transferts directs locaux peuvent utiliser le gateway loopback avec un lien signé (remplacer uniquement l'origine de l'URL par `http://127.0.0.1:18765`). Les logs et fichiers sont complets ; la pagination limite seulement les octets renvoyés dans une réponse MCP, pas la taille des fichiers créés ou téléchargés. Les aperçus d'images peuvent avoir un plafond configurable (`MAX_IMAGE_BYTES`, désactivé par défaut), distinct du transfert d'artefacts.
 
+
+### Explorateur Local et Cloud
+
+Dans ChatGPT, demander « Ouvre l’explorateur de fichiers ». L’outil
+`open_file_manager` affiche le sélecteur **Local / Cloud** sur le MCP principal.
+Le gateway déclare les deux sources et la copie dans `register_file_manager`.
+Le paquet Python `mcp-storage` fournit l’interface et ses menus.
+**Local** parcourt le vrai `/workspace` via le runner. **Cloud** parcourt
+le catalogue B2 de `mcp-storage`. Chaque source retrouve le dernier
+dossier ouvert. La vue Local propose un aperçu texte borné et utilise les
+liens temporaires d’artefacts pour le téléchargement. Cloud permet de
+parcourir et de télécharger les fichiers catalogués.
+
+Dans les détails d’un fichier local, **Copy to Cloud** copie le fichier
+en arrière-plan sous le même chemin relatif. L’original reste disponible
+dans le workspace. Le runner fournit la version et les octets du fichier.
+Le SDK relit et vérifie l’objet B2 avant de le rendre visible dans Cloud.
+Une nouvelle copie du même contenu est idempotente. Un contenu différent
+au même chemin est signalé sans écrasement.
+Prévoir de la place temporaire sur le volume du catalogue pour les octets
+reçus et leur encodage éventuel.
+
+Les demandes de copie sont enregistrées dans le volume du catalogue.
+Sélectionner de nouveau le fichier affiche la progression et le résultat.
+Après un redémarrage du gateway, une copie interrompue repart depuis le début
+si la version de la source est encore disponible. À la fin, **Open Cloud
+folder** ouvre le dossier de destination.
+
+Pour activer Cloud, fournir ensemble les cinq paramètres privés
+`UNIVERSAL_SANDBOX_B2_BUCKET_NAME`, `UNIVERSAL_SANDBOX_B2_REGION`,
+`UNIVERSAL_SANDBOX_B2_ENDPOINT`, `UNIVERSAL_SANDBOX_B2_KEY_ID` et
+`UNIVERSAL_SANDBOX_B2_APPLICATION_KEY`. L’endpoint est l’origine HTTPS
+compatible S3. Utiliser une clé limitée au bucket et au préfixe
+du sandbox, avec les droits de lecture et d’écriture des objets. Le
+nettoyage des objets temporaires sans référence requiert aussi la
+suppression des versions de ces objets. Sans configuration valide,
+la vue Cloud indique qu’elle est
+indisponible et le workspace reste accessible.
+
+Le catalogue SQLite réside sur le volume Compose `cloud-catalog`, dans
+`/data/storage`, avec le namespace `universal-sandbox`. Conserver ou
+restaurer ce volume pour retrouver les chemins logiques. La vue Cloud
+affiche les fichiers inscrits dans ce catalogue. Une installation avec un
+catalogue neuf affiche un dossier vide jusqu’à la première copie vérifiée.
+
+Après une mise à jour du gateway, actualiser la connexion du plugin
+dans ChatGPT pour découvrir le nouvel outil.
+
 ## 6. Persistance et opérations
 
 - `/workspace` : fichiers, projets, dépôts Git, modèles et résultats persistants.
@@ -277,16 +326,28 @@ Ce service expose un terminal root dans un conteneur ou une VM doté(e) d'Intern
 
 L'isolation Docker ne remplace pas une VM. Le runner partage le noyau de l'hôte ; il peut aussi joindre des adresses réseau accessibles depuis son bridge, y compris potentiellement le LAN et les services de l'hôte. **Si tu souhaites exécuter du code non fiable, déploie sur une VM ou un serveur dédié sans données personnelles et filtre l'accès réseau aux sous-réseaux privés, au service de métadonnées cloud et au réseau de gestion.** Cela n'empêche pas les téléchargements Internet habituels. Les répertoires de projet ne sont pas isolés entre eux. Prévois une limite de disque au niveau du stockage si plusieurs gros modèles ou rendus sont téléchargés. Le moteur n'implémente pas une politique anti-intrusion complète, un contrôle des quotas multi-tenant, ou un audit de sécurité indépendant.
 
-## 8. Tests et état de validation
+## 8. Build et tests
+
+Le gateway installe le SDK `mcp-storage` à partir d’un commit et d’une
+empreinte SHA‑256 épinglés dans `gateway/requirements.txt`. L’archive inclut
+l’explorateur compilé. Depuis la racine d’Universal Sandbox :
+
+```bash
+docker build gateway
+```
 
 ```bash
 python3 -m venv .venv
 source .venv/bin/activate
-pip install -r requirements-test.txt -r gateway/requirements.txt
+pip install -r requirements-test.txt
 python -m pytest -q tests
 ```
 
-Les tests incluent commandes (stdout, stderr, exit code), jobs longs, offsets, annulation, fichiers et binaire, absence de plafonds de réponse, endpoints runner authentifiés, sécurité de chemins, liens signés, validation JWT, migration de configuration, paramètres KVM, génération du seed, construction des commandes QEMU et persistance/agrandissement simulés du disque. Ils ne remplacent pas un vrai démarrage de VM. Le test tmux nécessite tmux ; le test MCP de bout en bout local nécessite le SDK MCP. Les deux sont ignorés si ces dépendances ne sont pas installées. L'intégration Cloudflare, le login Keycloak réel, Docker, le GPU et le démarrage de QEMU/KVM (y compris cloud-init, systemd et Docker invité) doivent être testés sur le serveur de déploiement. L'environnement de développement ne possède ni Docker, ni QEMU, ni `/dev/kvm` ; seuls les tests Python et la validation statique ont été exécutés. Aucun déploiement n'est effectué par ce ZIP.
+La suite couvre les commandes, les jobs, les fichiers, les liens signés,
+le protocole MCP, la validation JWT et les tests simulés de configuration KVM.
+Le test de terminal nécessite tmux. Le build du gateway et son explorateur
+sont testables localement avec Docker. Valider Cloudflare, Keycloak,
+Backblaze B2, le GPU et le démarrage de la VM sur l’hôte de déploiement.
 
 Sources techniques :
 - [SDK MCP Python (ligne v1)](https://py.sdk.modelcontextprotocol.io/v1/)

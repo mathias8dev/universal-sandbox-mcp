@@ -22,13 +22,15 @@ SPEC.loader.exec_module(oauth)
 CheckError = oauth.CheckError
 
 READ = {
-    'sandbox': set('get_job_status list_jobs read_terminal list_terminals list_files read_file file_info system_info read_image'.split()),
+    'sandbox': set('get_job_status list_jobs read_terminal list_terminals list_files read_file file_info system_info read_image open_file_manager'.split()),
     'maintenance': set('infrastructure_status infrastructure_logs list_mcps mcp_logs job_status search_mcps discover_mcp_tools describe_mcp_tool check_mcp_health refresh_mcp_registry list_mcp_dependencies invoke_mcp_read_tool list_mcp_versions'.split()),
 }
 WRITE = {
     'sandbox': set('execute_command execute_python start_job cancel_job open_terminal send_terminal terminal_key close_terminal create_workspace write_file remove_file download_file http_request browser_execute publish_artifact create_upload_url'.split()),
     'maintenance': set('restart_service repair_infrastructure rebuild_service create_kvm_snapshot restore_kvm_snapshot resize_kvm prepare_mcp_upload deploy_mcp rollback_mcp stop_mcp start_mcp register_external_mcp unregister_external_mcp authorize_mcp_tools revoke_mcp_tools invoke_mcp_tool export_mcp_source export_mcp_bundle import_mcp_bundle rebuild_mcp_source'.split()),
 }
+SANDBOX_CLOUD_READ = {'storage_list_files', 'storage_file_info', 'storage_download_file', 'cloud_copy_status'}
+SANDBOX_CLOUD_WRITE = {'copy_workspace_file_to_cloud'}
 VERSION = '2025-06-18'
 INIT = {'jsonrpc':'2.0','id':1,'method':'initialize','params':{'protocolVersion':VERSION,'capabilities':{},'clientInfo':{'name':'usm-integration-test','version':'1.0'}}}
 
@@ -40,8 +42,13 @@ def require(condition, message):
 
 def assert_inventory(tools, realm):
     names = [t.get('name') for t in tools if isinstance(t, dict)]
-    expected = READ[realm] | WRITE[realm]
     require(len(names) == len(tools) and all(isinstance(n,str) for n in names) and len(names) == len(set(names)), 'Malformed or duplicate tool name')
+    cloud_tools = SANDBOX_CLOUD_READ | SANDBOX_CLOUD_WRITE
+    cloud = cloud_tools & set(names) if realm == 'sandbox' else set()
+    require(not cloud or cloud == cloud_tools, 'Incomplete cloud file tool inventory')
+    readonly = READ[realm] | (cloud & SANDBOX_CLOUD_READ)
+    write = WRITE[realm] | (cloud & SANDBOX_CLOUD_WRITE)
+    expected = readonly | write
     missing, extra = expected - set(names), set(names) - expected
     require(not missing and not extra, 'Tool inventory mismatch: missing='+','.join(sorted(missing))+'; unexpected='+','.join(sorted(extra)))
     for t in tools:
@@ -56,8 +63,8 @@ def assert_inventory(tools, realm):
             raise CheckError(name+': invalid JSON Schema') from None
         require(isinstance(t.get('description'),str) and bool(t['description'].strip()),name+': missing description')
         ann = t.get('annotations',{})
-        require(isinstance(ann,dict) and ann.get('readOnlyHint') is (name in READ[realm]),name+': incorrect readOnlyHint')
-    print(f'Inventory: {len(tools)} tools; {len(READ[realm])} read-only, {len(WRITE[realm])} write/action; schemas and annotations OK', flush=True)
+        require(isinstance(ann,dict) and ann.get('readOnlyHint') is (name in readonly),name+': incorrect readOnlyHint')
+    print(f'Inventory: {len(tools)} tools; {len(readonly)} read-only, {len(write)} write/action; schemas and annotations OK', flush=True)
 
 
 def init_headers(extra, token=None):
@@ -160,6 +167,16 @@ def check_read(session,realm):
     if realm=='sandbox':
         value=session.call('list_files',{'path':'.','limit':1})
         require(isinstance(value,dict) and isinstance(value.get('entries'),list) and isinstance(value.get('total'),int),'list_files: unexpected result')
+        explorer=session.call('open_file_manager',{})
+        sources = explorer.get('sources') if isinstance(explorer, dict) else None
+        require(isinstance(sources, list) and any(
+            isinstance(source, dict) and source.get('id') == 'local'
+            and source.get('kind') == 'files' and source.get('available') is True
+            and source.get('list_tool') == 'list_files'
+            and source.get('read_tool') == 'read_file'
+            and source.get('download_tool') == 'publish_artifact'
+            for source in sources),
+                'open_file_manager: unexpected workspace tools')
         info=session.call('system_info',{})
         require(isinstance(info,dict) and bool(info.get('job_id')),'system_info: runner did not return a job')
         info=wait_job(session,info)
