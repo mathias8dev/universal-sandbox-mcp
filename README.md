@@ -216,6 +216,36 @@ Ne jamais placer de secrets dans le ZIP. Les productions volumineuses peuvent pa
 
 Le processus du modèle exécute un nettoyage au démarrage puis toutes les cinq minutes avec une autorisation séparée. Archiver un nom le masque de la liste active. La corbeille conserve ses octets et son historique. La suppression définitive retire cet historique. Le nettoyage efface les objets physiques une heure après la disparition de leur dernière référence. Pour des sauvegardes indépendantes, prévoir un dépôt Restic et une tâche opérateur selon le [guide des opérations](https://github.com/mathias8dev/mcp-storage#capacity-and-recovery). La première ouverture d’un ancien catalogue migre son schéma. Sauvegarder catalogue et objets avant toute mise à niveau.
 
+#### Sauvegardes automatiques pour un nouveau MCP
+
+Le modèle épingle `mcp-storage 0.4.0` à un commit et à son empreinte SHA‑256.
+Conserver ce verrou dans le `requirements.txt` du nouveau MCP pour disposer
+du planificateur et des tests de restauration.
+
+Initialiser un dépôt Restic distinct et fournir `RESTIC_REPOSITORY` et ses
+identifiants dans l’environnement privé du nouveau MCP. Déployer avec
+`persistent_data=true` pour retrouver le résultat et l’échéance après un
+redémarrage. L’application lance le processus de sauvegarde quand
+`MCP_STORAGE_BACKUP_INTERVAL_SECONDS` est défini.
+
+| Paramètre privé | Effet |
+| --- | --- |
+| `MCP_STORAGE_BACKUP_INTERVAL_SECONDS` | Active la tâche et définit l’intervalle entre deux sauvegardes réussies. |
+| `MCP_STORAGE_BACKUP_KEEP_LAST` | Nombre de points de restauration à garder. Utiliser `1` pour le dernier état. Sans valeur, la rétention relève du dépôt. |
+| `MCP_STORAGE_BACKUP_VERIFY_INTERVAL_SECONDS` | Restaure un snapshot dans un catalogue jetable au premier passage, puis selon cet intervalle. |
+| `MCP_STORAGE_BACKUP_PRUNE_INTERVAL_SECONDS` | Cadence facultative du nettoyage des packs du dépôt. Affecter ce travail à un seul processus planifié par dépôt. |
+| `MCP_STORAGE_BACKUP_WORK_DIR` | Répertoire privé de travail, éventuellement monté sur un disque dédié. Par défaut, `/data/storage`. |
+| `MCP_STORAGE_BACKUP_CACHE_BYTES`, `MCP_STORAGE_BACKUP_MAX_STAGE_BYTES` | Budget du cache persistant et plafond des octets originaux préparés par snapshot. |
+| `MCP_STORAGE_BACKUP_RETRY_SECONDS`, `MCP_STORAGE_BACKUP_RESTIC_TIMEOUT_SECONDS` | Délai de reprise après échec et délai maximal par commande Restic. |
+
+Le journal du conteneur signale les sauvegardes et erreurs. L’opérateur peut
+vérifier le dernier résultat avec `python /app/app.py backup-status` dans le
+conteneur, ou évaluer l’échéance immédiatement avec `python /app/app.py backup`.
+Quand les tests sont activés, la rétention vérifie un nouveau point avant de
+supprimer le dernier snapshot testé. En cas d’échec, la reprise reteste le même
+snapshot. Prévoir une sauvegarde distincte pour les fichiers
+de travail hors catalogue et les bases métier du MCP.
+
 **Données persistantes optionnelles** : `deploy_mcp(..., persistent_data=true)` monte un volume dédié au nom de l'application sur `/data`. L'ancienne version est arrêtée avant le démarrage de la candidate pour éviter les écritures concurrentes ; il y a donc une interruption. Le rollback concerne l'image et le routage, pas les migrations de schéma ni les données. Prévoir des sauvegardes applicatives. Les paramètres privés peuvent être placés par l'opérateur dans `/var/lib/universal-sandbox-factory/runtime-env/<nom>.env`, propriétaire `sandbox-deploy`, permissions `0600`. Ils sont passés seulement au conteneur de ce nom, pas à l'étape de build ; le code applicatif a accès à ses propres secrets, ne les journalisez pas.
 
 ## 5. Outils de maintenance V3
