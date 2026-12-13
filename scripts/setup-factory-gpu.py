@@ -83,7 +83,7 @@ print(json.dumps({'nvidia_smi':smi,'cuda_devices':count.value,'cuda_memory_round
 FILES = (
     'maintenance/gpu.py', 'maintenance/factory.py','maintenance/sources.py','README-FACTORY-SOURCES.md','maintenance/cgroups.py','maintenance/resources.py','README-FACTORY-CGROUPS.md','README-FACTORY-RESOURCES.md', 'maintenance/server.py',
     'scripts/verify-factory-lifecycle.py','README-FACTORY-RESILIENCE.md','scripts/verify-factory-network.py', 'README-FACTORY-NETWORK.md',
-    'maintenance/registry.py', 'deploy/factory-registry.json', 'scripts/setup-factory-registry.py',
+    'maintenance/registry.py', 'deploy/factory-registry.example.json', 'scripts/setup-factory-registry.py',
     'scripts/verify-registry.py', 'scripts/check-mcp-integration.py', 'README-FACTORY-REGISTRY.md',
     'scripts/setup-factory-gpu.py', 'scripts/reconcile-install.py',
     'scripts/setup-all.sh', 'scripts/install-maintenance.sh', 'mise.toml',
@@ -107,6 +107,17 @@ def rootless(args):
 
 def env(path):
     return dict(line.split('=',1) for line in path.read_text().splitlines() if '=' in line and not line.startswith('#'))
+
+
+def operator_config(relative):
+    local = ROOT / relative
+    installed = CONTROL / relative
+    for path in (local, installed):
+        if path.is_symlink():
+            raise RuntimeError(f'Operator profile must be a regular file: {path}')
+        if path.is_file():
+            return path
+    return local.with_suffix('.example.json')
 
 
 def cdi_present(device):
@@ -218,10 +229,13 @@ def activate(policy, cfg):
     if active_jobs(state): raise RuntimeError('Maintenance jobs are active. Finish them before restarting the Factory.')
     src_policy=ROOT/POLICY
     targets={CONTROL/rel:(ROOT/rel).read_bytes() for rel in FILES}
+    registry = ROOT / 'deploy/factory-registry.json'
+    if registry.is_file():
+        targets[CONTROL/'deploy/factory-registry.json'] = registry.read_bytes()
     data=(json.dumps(policy,indent=2)+'\n').encode()
     targets[CONTROL/POLICY]=data
     previous={path:snapshot(path) for path in (*targets,src_policy)}
-    if all(path.is_file() and path.read_bytes()==contents for path,contents in targets.items()) and src_policy.read_bytes()==data:
+    if all(path.is_file() and path.read_bytes()==contents for path,contents in targets.items()) and (not src_policy.is_file() or src_policy.read_bytes()==data):
         try:
             if health(port,True):
                 print('Shared GPU already enabled. No service restart needed.'); return
@@ -239,8 +253,8 @@ def activate(policy, cfg):
         for path,contents in targets.items():
             atomic_write(path,contents)
         old=previous[src_policy]
-        if old is None: raise RuntimeError('Missing source GPU policy')
-        atomic_write(src_policy,data,mode=old[1],uid=old[2],gid=old[3])
+        if old is not None:
+            atomic_write(src_policy,data,mode=old[1],uid=old[2],gid=old[3])
         run(['systemctl','start',UNIT]); wait_health(port,True)
     except BaseException:
         subprocess.run(['systemctl','stop',UNIT],check=False)
@@ -260,7 +274,7 @@ def main():
     if not CONTROL.is_dir() or not RUNTIME.is_dir(): raise RuntimeError('Install the Factory first')
     if args.check and args.install_toolkit: raise RuntimeError('--check never installs packages')
     cfg=env(CONTROL/'.maintenance.env')
-    original=read_policy(ROOT/POLICY)
+    original=read_policy(operator_config(POLICY))
     policy=policy_from({**original,'enabled':True})
     if cfg.get('FACTORY_BACKEND')=='docker' or env(Path('/etc/universal-sandbox/factory.env')).get('FACTORY_BACKEND')=='docker':
         ensure_cdi(policy,configure=not args.check,install_toolkit=args.install_toolkit)

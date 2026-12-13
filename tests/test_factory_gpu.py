@@ -147,7 +147,10 @@ def mock_install(tmp_path,monkeypatch):
     for root in (source,control):
         for rel in (*setup.FILES,str(setup.POLICY)):
             path=root/rel;path.parent.mkdir(parents=True,exist_ok=True)
-            path.write_bytes((ROOT/rel).read_bytes() if root==source else b'old\n')
+            template = ROOT / rel
+            if Path(rel) == setup.POLICY:
+                template = template.with_suffix('.example.json')
+            path.write_bytes(template.read_bytes() if root==source else b'old\n')
     monkeypatch.setattr(setup,'ROOT',source); monkeypatch.setattr(setup,'CONTROL',control);monkeypatch.setattr(setup,'BACKUPS',backup)
     # Unit tests run without host privileges; preserve actual test uid/gid.
     atomic=setup.atomic_write
@@ -180,6 +183,22 @@ def test_activation_failure_restores_previous_sources(tmp_path,monkeypatch):
         setup.activate(policy_from({'enabled':True}),{'MAINT_PORT':'18775','FACTORY_STATE':str(state)})
     assert (source/setup.POLICY).read_bytes()==old
     for rel in (*setup.FILES,str(setup.POLICY)): assert (control/rel).read_bytes()==b'old\n'
+
+
+def test_activation_without_local_policy_only_updates_installed_policy(tmp_path, monkeypatch):
+    source, control, _, state, calls = mock_install(tmp_path, monkeypatch)
+    (source / setup.POLICY).unlink()
+    monkeypatch.setattr(setup, 'wait_health', lambda *args: None)
+    monkeypatch.setattr(setup, 'health', lambda *args: True)
+    policy = policy_from({'enabled': True})
+    cfg = {'MAINT_PORT': '18775', 'FACTORY_STATE': str(state)}
+    setup.activate(policy, cfg)
+    assert not (source / setup.POLICY).exists()
+    assert json.loads((control / setup.POLICY).read_text()) == policy
+    assert setup.operator_config(setup.POLICY) == control / setup.POLICY
+    calls.clear()
+    setup.activate(policy, cfg)
+    assert not calls
 
 
 def test_maintenance_tool_schema_contains_optional_gpu():

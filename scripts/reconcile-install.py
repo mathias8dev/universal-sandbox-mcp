@@ -14,7 +14,9 @@ UNITDIR=Path('/etc/systemd/system')
 FACTORY='universal-sandbox-factory.service'
 ADMIN='universal-sandbox-admin.service'
 # Explicit operator-reviewed files only. No project .env, source-generated code or host mounts copied here.
-FILES=('maintenance/docker_backend.py','maintenance/docker_broker.py','maintenance/docker_migrate.py','maintenance/universal-sandbox-docker-broker.service','maintenance/docker-factory.conf','scripts/setup-factory-docker.py','scripts/verify-docker-lifecycle.py','scripts/verify-docker-host.py','README-FACTORY-DOCKER.md','compose.yml','compose.maintenance-auth.yml','.env.example','mise.toml','README.md','README-v2.md','scripts/setup.py','scripts/setup-all.sh','scripts/setup-tunnel.sh','scripts/setup-named-tunnels.py','scripts/install-maintenance.sh','scripts/check-maintenance.py','scripts/check-ports.py','scripts/reconcile-oauth.py','scripts/reconcile-install.py','maintenance/setup.py','maintenance/factory.py','maintenance/sources.py','maintenance/cgroups.py','maintenance/resources.py','README-FACTORY-SOURCES.md','README-FACTORY-CGROUPS.md','README-FACTORY-RESOURCES.md','scripts/verify-factory-lifecycle.py','README-FACTORY-RESILIENCE.md','scripts/verify-factory-network.py','README-FACTORY-NETWORK.md','maintenance/gpu.py','maintenance/registry.py','deploy/factory-registry.json','scripts/setup-factory-registry.py','scripts/verify-registry.py','README-FACTORY-REGISTRY.md','maintenance/server.py','deploy/factory-gpu.json','scripts/setup-factory-gpu.py','README-FACTORY-GPU.md','maintenance/admin.py','scripts/check-mcp-oauth.py','scripts/check-mcp-integration.py','README-INTEGRATION.md','README-AUDIT.md','README-SUBJECT.md','maintenance/universal-sandbox-factory.service')
+FILES=('maintenance/docker_backend.py','maintenance/docker_broker.py','maintenance/docker_migrate.py','maintenance/universal-sandbox-docker-broker.service','maintenance/docker-factory.conf','scripts/setup-factory-docker.py','scripts/verify-docker-lifecycle.py','scripts/verify-docker-host.py','README-FACTORY-DOCKER.md','compose.yml','compose.maintenance-auth.yml','.env.example','mise.toml','README.md','README-v2.md','scripts/setup.py','scripts/setup-all.sh','scripts/setup-tunnel.sh','scripts/setup-named-tunnels.py','scripts/install-maintenance.sh','scripts/check-maintenance.py','scripts/check-ports.py','scripts/reconcile-oauth.py','scripts/reconcile-install.py','maintenance/setup.py','maintenance/factory.py','maintenance/sources.py','maintenance/cgroups.py','maintenance/resources.py','README-FACTORY-SOURCES.md','README-FACTORY-CGROUPS.md','README-FACTORY-RESOURCES.md','scripts/verify-factory-lifecycle.py','README-FACTORY-RESILIENCE.md','scripts/verify-factory-network.py','README-FACTORY-NETWORK.md','maintenance/gpu.py','maintenance/registry.py','deploy/factory-registry.example.json','scripts/setup-factory-registry.py','scripts/verify-registry.py','README-FACTORY-REGISTRY.md','maintenance/server.py','deploy/factory-gpu.example.json','scripts/setup-factory-gpu.py','README-FACTORY-GPU.md','maintenance/admin.py','scripts/check-mcp-oauth.py','scripts/check-mcp-integration.py','maintenance/universal-sandbox-factory.service')
+# The GPU policy is applied separately by setup:gpu after a hardware probe.
+OPERATOR_CONFIG = ('deploy/factory-registry.json',)
 
 def env(path):
     return dict(line.split('=',1) for line in path.read_text().splitlines() if '=' in line and not line.startswith('#'))
@@ -119,7 +121,7 @@ def main():
     print('Preserving live ports: '+', '.join(f'{k}={v}' for k,v in ports.items()),flush=True)
     # Save the previous operator-owned configuration privately; this is not a full database/VM backup.
     backup=Path(tempfile.mkdtemp(prefix='v3.3-',dir='/var/lib/universal-sandbox-backups')); backup.chmod(0o700)
-    for prefix,root,paths in (('checkout',ROOT,('.env','deploy/realm.generated.json')),('control',CONTROL,('.env','.maintenance.env','deploy/realm.generated.json','deploy/maintenance-realm.generated.json',*FILES)),('system',SYSTEM,('factory.env',)),('units',UNITDIR,(FACTORY,FACTORY+'.d/override.conf'))):
+    for prefix,root,paths in (('checkout',ROOT,('.env','deploy/realm.generated.json')),('control',CONTROL,('.env','.maintenance.env','deploy/realm.generated.json','deploy/maintenance-realm.generated.json','deploy/factory-gpu.json',*FILES,*OPERATOR_CONFIG)),('system',SYSTEM,('factory.env',)),('units',UNITDIR,(FACTORY,FACTORY+'.d/override.conf'))):
         for rel in paths:
             src=root/rel
             if src.is_file():
@@ -133,8 +135,10 @@ def main():
     for path,realm in ((ROOT/'deploy/realm.generated.json','sandbox'),(CONTROL/'deploy/realm.generated.json','sandbox'),(CONTROL/'deploy/maintenance-realm.generated.json','maintenance')): update_template(path,realm,mod.MAPPER,mod.SUBJECT_MAPPER)
     # Run live Keycloak reconciliation before restarting any maintenance service.
     subprocess.run([sys.executable,str(ROOT/'scripts/reconcile-oauth.py')],check=True,cwd=ROOT)
-    for rel in FILES:
+    for rel in (*FILES, *OPERATOR_CONFIG):
         src=ROOT/rel; dst=CONTROL/rel
+        if rel in OPERATOR_CONFIG and src.is_symlink():
+            raise RuntimeError('Operator profile must be a regular file: '+str(src))
         if src.is_file():
             dst.parent.mkdir(parents=True,exist_ok=True)
             if dst.is_symlink(): raise RuntimeError('Refusing to overwrite symlink: '+str(dst))

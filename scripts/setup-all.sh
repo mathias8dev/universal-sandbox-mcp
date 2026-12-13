@@ -134,7 +134,7 @@ for attempt in {1..20}; do
   if [[ $attempt != 20 ]]; then sleep 10; fi
 done
 [[ $ready == 1 ]] || fail 'Local check did not pass; installation is retained. Inspect maintenance logs and README, then rerun the check. Do not delete volumes.'
-if [[ ${SETUP_FACTORY_GPU:-0} == 1 ]] || python3 -c 'import json; import sys; sys.exit(0 if json.load(open("deploy/factory-gpu.json"))["enabled"] else 1)'; then
+if [[ ${SETUP_FACTORY_GPU:-0} == 1 ]]; then
   "${PRIV[@]}" python3 "$ROOT/scripts/setup-factory-gpu.py"
 fi
 if [[ $SETUP_WATCHDOG == 1 ]]; then "${PRIV[@]}" systemctl enable --now universal-sandbox-watchdog.timer; fi

@@ -32,7 +32,20 @@ if id -nG sandbox-deploy | grep -Eq '(^| )(docker|sudo|wheel)( |$)'; then echo '
 
 install -d -m 0755 /opt/universal-sandbox "$DEST"
 # Copy reviewed source only; never sync arbitrary sandbox-written paths into this checkout.
-for dir in gateway runner kvm maintenance deploy scripts tests; do cp -a -- "$ROOT/$dir" "$DEST/$dir"; done
+for dir in gateway runner kvm maintenance scripts tests; do cp -a -- "$ROOT/$dir" "$DEST/$dir"; done
+install -d -m 0755 "$DEST/deploy"
+for file in auth-proxy.conf maintenance-auth-proxy.conf realm.generated.json; do
+  install -m 0644 "$ROOT/deploy/$file" "$DEST/deploy/$file"
+done
+for file in factory-gpu.example.json factory-registry.example.json; do
+  install -m 0644 "$ROOT/deploy/$file" "$DEST/deploy/$file"
+done
+# Enable the checkout's GPU profile only after setup:gpu has probed the hardware.
+install -m 0644 "$DEST/deploy/factory-gpu.example.json" "$DEST/deploy/factory-gpu.json"
+registry="$ROOT/deploy/factory-registry.json"
+[[ ! -L $registry ]] || { echo "Operator profile must be a regular file: $registry" >&2; exit 1; }
+[[ -f $registry ]] || registry="$DEST/deploy/factory-registry.example.json"
+install -m 0644 "$registry" "$DEST/deploy/factory-registry.json"
 for file in compose.yml compose.gpu.yml compose.kvm.yml compose.kvm.ssh.yml compose.maintenance-auth.yml .dockerignore requirements-test.txt mise.toml README.md README-v2.md README-FACTORY-GPU.md README-FACTORY-REGISTRY.md README-FACTORY-NETWORK.md README-FACTORY-RESILIENCE.md README-FACTORY-CGROUPS.md README-FACTORY-RESOURCES.md README-FACTORY-SOURCES.md README-FACTORY-DOCKER.md; do install -m 0644 "$ROOT/$file" "$DEST/$file"; done
 install -m 0600 "$ROOT/.env" "$DEST/.env"
 chown -R root:root "$DEST"; chmod -R go-w "$DEST"; chmod 0600 "$DEST/.env"

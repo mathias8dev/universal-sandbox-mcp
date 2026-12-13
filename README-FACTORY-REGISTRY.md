@@ -1,33 +1,32 @@
 # Universal Sandbox — MCP Registry / Gateway
 
-Cette évolution étend Maintenance Sandbox sans créer un autre plugin. Le MCP expose 28 outils : les 16 outils d'administration existants et 12 outils de découverte, d'autorisation et d'invocation. Universal Sandbox conserve ses 25 outils. Les MCP enfants restent indépendants et continuent de disposer de leur URL et de leur authentification OAuth propres.
+Le registre de Maintenance permet de découvrir les outils des MCP enfants et
+des services externes déclarés par l’opérateur. Chaque MCP enfant conserve
+son URL et son client OAuth. Le [README principal](README.md) décrit
+l’installation et le premier déploiement.
 
-## Installation sur Genesis (version avec patch GPU)
+## Appliquer et vérifier un registre opérateur
 
-Appliquer le patch depuis le checkout V3.3 ayant déjà reçu les patchs Subject, List Results et Shared GPU. L'opérateur doit relire et appliquer le patch localement ; le serveur n'est pas autorisé à modifier sa propre couche de contrôle. Ne pas lancer pendant un build ou une opération de maintenance active.
-
-```bash
-cd ~/CodeProjects/universal-sandbox-mcp
-unzip -o ~/Downloads/usm-mcp-registry-patch.zip -d /tmp
-bash /tmp/usm-mcp-registry-patch/apply.sh "$PWD" --enable
-```
-
-Sans `--enable`, seul le code source est mis à jour. Pour installer/réconcilier ensuite :
+Une installation neuve utilise un registre vide, fourni par
+[le modèle de configuration](deploy/factory-registry.example.json). Pour
+déclarer des dépendances ou des alias externes, créer ou modifier
+`deploy/factory-registry.json` dans le checkout opérateur, puis exécuter :
 
 ```bash
 mise run setup:registry
-```
-
-Le script vérifie le SDK MCP existant dans le venv de maintenance, exécute un test de protocole réel avec deux MCP de test isolés et un JWT signé, sauvegarde les fichiers installés et redémarre seulement `universal-sandbox-factory.service`. Il restaure les anciens fichiers si le nouveau service échoue au contrôle HTTP. Il ne régénère aucun secret, ne reconfigure ni Keycloak ni Cloudflare, ne recrée pas KVM, ne modifie pas les pilotes GPU, ne supprime pas les conteneurs ni leurs données. Le test de protocole n'utilise pas Keycloak réel ni les applications de production. Une requête déjà en cours peut être interrompue au redémarrage de la Factory ; attendre la fin de ces requêtes avant la migration.
-
-```bash
 mise run verify:registry
 mise run maintenance-check
 ```
 
-`REGISTRY REAL MCP FIXTURE PASS` signifie que l'initialisation, la découverte et les appels contrôlés ont fonctionné avec le véritable SDK. `FACTORY REGISTRY INSTALLED` confirme la synchronisation et la santé locale de la Factory. Cela ne remplace ni `mise run verify:e2e` pour OAuth public, ni un essai d'une application réelle depuis ChatGPT. Le SDK et jsonschema sont déjà installés par les dépendances de maintenance ; aucune installation APT n'est requise. Si le test échoue pour une dépendance absente, installer les dépendances Python de `maintenance/requirements.txt` dans le venv existant en suivant la procédure d'installation revue, sans modifier la configuration OAuth.
+Attendre la fin des opérations de maintenance avant d’appliquer la
+configuration. Le service Factory peut redémarrer pendant l’application.
+Le test de registre utilise deux MCP jetables et des jetons de test.
+Exécuter aussi `mise run verify:e2e` pour contrôler OAuth public, puis
+tester le parcours visé dans le client.
 
-Actualiser **une seule fois** les outils de Maintenance Sandbox dans ChatGPT. Vérifier la disponibilité des 28 outils. Les nouvelles applications déployées dans la Factory sont découvertes automatiquement sans refresh du plugin ni ajout individuel. Les outils de délégation d'action restent des actions, et ne contournent pas les permissions/confirmations ChatGPT.
+Les nouvelles applications publiées par la Factory apparaissent dans le
+registre Maintenance. Rafraîchir les outils du client lorsque les schémas
+du MCP Maintenance lui-même évoluent.
 
 ## Fonctionnement
 
@@ -66,7 +65,7 @@ Les autorisations sont persistées dans `FACTORY_STATE/registry-grants.json` (le
 
 ## Ajouter un MCP existant (Content Creation Studio, par exemple)
 
-Le fichier de référence est `deploy/factory-registry.json` dans le checkout. Ne pas inscrire d'URL secrète ni de token dans Git. Exemple d'alias pour un endpoint à URL privée, avec une révision indicative :
+Le profil local est `deploy/factory-registry.json` dans le checkout. Les URL privées et les jetons se configurent dans des fichiers privés hors Git. Exemple d'alias pour un endpoint à URL privée, avec une révision indicative :
 
 ```json
 {
@@ -94,7 +93,3 @@ sudoedit /etc/universal-sandbox/registry-secrets/content-creation-studio.url
 Inscrire uniquement l'URL MCP privée complète, connue et déjà autorisée, sur une ligne. Pour un serveur avec URL publique `/mcp` et jeton bearer dédié, configurer `url` et `bearer_file` à la place, puis créer le fichier du jeton de même manière. Pour une URL sans credential, `url` suffit. Les credentials doivent être root-owned, 0640 (groupe sandbox-deploy) ou 0600 si le service a effectivement lecture. Ni OAuth dynamique externe ni refresh token ne sont gérés automatiquement dans cette version ; utiliser un credential interservice autorisé et le renouveler sur l'hôte.
 
 `mise run setup:registry` synchronise la déclaration revue. Puis demander à Maintenance Sandbox d'activer l'alias via `register_external_mcp`, de découvrir ses outils, et de solliciter l'accord sur les outils précis. L'enregistrement ne permet pas de modifier le code source, les conteneurs ni le tunnel d'une application externe : l'adoption pour sa maintenance système est une autre évolution. Ne pas migrer ses données pour l'enregistrer.
-
-## État de Stable Audio au moment de ce patch
-
-Le second build a terminé, mais le démarrage du conteneur a échoué dans Podman rootless avec `Couldn't open PID file .../rootless-netns-conn.pid: Permission denied`. Aucun MCP `stable-audio` n'a été publié. Le test CPU déjà réussi n'est pas un test de l'inférence CUDA. Ce patch est indépendant de la réparation de Pasta et ne change pas les droits de fichiers réseau de l'hôte ; diagnostiquer et réparer ce problème avant de relancer le déploiement. Le registre ne présente pas un service en échec comme disponible.

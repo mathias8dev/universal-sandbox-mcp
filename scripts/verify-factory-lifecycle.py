@@ -181,7 +181,8 @@ def launch_delegated(network_only=False,egress=False,settings_file=None):
             os.chown(dst.parent,0,account.pw_gid);dst.parent.chmod(0o750)
             shutil.copyfile(src,dst);os.chown(dst,0,account.pw_gid);dst.chmod(0o640)
         policy_path=stage/'fixture-config.json'
-        cfg={'settings':settings_from(settings_file or FACTORY_ENV),'gpu_policy':read_policy(ROOT/'deploy/factory-gpu.json')}
+        policy = Path('/opt/universal-sandbox/control/deploy/factory-gpu.json')
+        cfg={'settings':settings_from(settings_file or FACTORY_ENV),'gpu_policy':read_policy(policy)}
         policy_path.write_text(json.dumps(cfg));os.chown(policy_path,0,account.pw_gid);policy_path.chmod(0o640)
         print('Running Factory verification in delegated systemd unit '+unit,flush=True)
         subprocess.run(systemd_command(unit,stage/'scripts/verify-factory-lifecycle.py',network_only,egress),check=True)

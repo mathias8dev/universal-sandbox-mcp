@@ -1,5 +1,7 @@
 # Universal Sandbox MCP — v2 (Docker + KVM)
 
+Pour une nouvelle installation ou une mise à jour, suivre le [README actuel](README.md). Ce document conserve la référence du runner et les procédures V2.
+
 Serveur MCP généraliste privé, auto-hébergé et connecté à Internet. Il donne à un client MCP (ChatGPT, Codex, Inspector…) un véritable environnement de développement Linux. L'environnement d'exécution possède les droits root **dans le conteneur Docker ou la machine virtuelle KVM**, jamais sur l'hôte. Ce projet est destiné à un seul propriétaire de confiance, pas à un service public multi-utilisateur.
 
 ## Architecture

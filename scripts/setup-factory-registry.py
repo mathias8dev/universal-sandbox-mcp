@@ -27,7 +27,7 @@ VENV=Path('/opt/universal-sandbox/maintenance-venv/bin/python')
 FILES=(
     'maintenance/registry.py','maintenance/server.py','maintenance/requirements.txt','maintenance/factory.py','maintenance/sources.py','maintenance/cgroups.py','maintenance/resources.py','README-FACTORY-SOURCES.md','README-FACTORY-CGROUPS.md','README-FACTORY-RESOURCES.md',
     'scripts/verify-factory-lifecycle.py','README-FACTORY-RESILIENCE.md','scripts/verify-factory-network.py','README-FACTORY-NETWORK.md',
-    'deploy/factory-registry.json','scripts/setup-factory-registry.py',
+    'deploy/factory-registry.example.json','scripts/setup-factory-registry.py',
     'scripts/verify-registry.py','scripts/check-mcp-integration.py','scripts/reconcile-install.py','scripts/install-maintenance.sh',
     'scripts/setup-factory-gpu.py','scripts/check-mcp-integration.py','maintenance/setup.py','mise.toml','README-FACTORY-REGISTRY.md',
 )
@@ -68,8 +68,9 @@ def install(migrate_defaults=False):
     if actual.get('User')!='sandbox-deploy' or actual.get('Group')!='sandbox-deploy' or actual.get('Delegate') not in ('yes','true'):
         raise RuntimeError('Factory unit must run as sandbox-deploy with Delegate=yes; inspect systemctl cat '+UNIT)
     # Validate actual config and run real SDK fixture before touching live files.
+    registry_config = helpers.operator_config('deploy/factory-registry.json')
     subprocess.run([str(VENV),'-c',
-        'from maintenance.registry import config_from; import json; from pathlib import Path; config_from(json.loads(Path("deploy/factory-registry.json").read_text()))'],cwd=ROOT,check=True)
+        'from maintenance.registry import config_from; import json, sys; from pathlib import Path; config_from(json.loads(Path(sys.argv[1]).read_text()))', str(registry_config)],cwd=ROOT,check=True)
     subprocess.run([str(VENV),str(ROOT/'scripts/verify-registry.py')],cwd=ROOT,check=True)
     # Prepare the exact candidate profile from both private env copies, and
     # exercise it in the real delegated fixture before touching live files.
@@ -78,7 +79,7 @@ def install(migrate_defaults=False):
     if any(v is None for v in env_previous.values()): raise RuntimeError('Missing installed maintenance/factory environment')
     maint_text,factory_text,settings,note=migrate_legacy(
         env_previous[maint_path][0].decode(),env_previous[factory_path][0].decode(),enabled=migrate_defaults)
-    expected_resources=resource_limits(settings,read_policy(ROOT/'deploy/factory-gpu.json'),False)[1]
+    expected_resources=resource_limits(settings,read_policy(CONTROL/'deploy/factory-gpu.json'),False)[1]
     print(note,flush=True)
     with tempfile.TemporaryDirectory(prefix='factory-resource-candidate-') as tmp:
         path=Path(tmp)/'resources.env'
@@ -88,6 +89,7 @@ def install(migrate_defaults=False):
     if any(helpers.snapshot(p)!=old for p,old in env_previous.items()):
         raise RuntimeError('Resource configuration changed during preflight; no changes made')
     changes={CONTROL/r:(ROOT/r).read_bytes() for r in FILES}
+    changes[CONTROL/'deploy/factory-registry.json'] = registry_config.read_bytes()
     for p,new in ((maint_path,maint_text.encode()),(factory_path,factory_text.encode())):
         if new!=env_previous[p][0]: changes[p]=new
     previous={p:helpers.snapshot(p) for p in changes}

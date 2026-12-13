@@ -1,4 +1,5 @@
 """Exercise the unified setup flow with simulated host commands, never start real services."""
+import json
 import os
 import shutil
 import subprocess
@@ -38,6 +39,7 @@ def test_fresh_setup(tmp_path):
     assert 'compose.gpu.yml up -d --build' in log
     assert 'install --stack-mode gpu' in log
     assert log.index('up -d --build')<log.index('install --stack-mode')<log.index('check\n')<log.index('systemctl enable')
+    assert 'gpu-setup\n' not in log
     assert (root/'.env').exists() and (root/'deploy/realm.generated.json').exists()
 
 def test_v2_preserves_secrets(tmp_path):
@@ -80,9 +82,22 @@ def test_named_flow_defaults_and_sequence(tmp_path):
 
 def test_shared_gpu_setup_is_independent_of_kvm(tmp_path):
     root,env=checkout(tmp_path)
+    env['SETUP_MODE']='kvm'
+    script=root/'scripts/setup-all.sh'
+    script.write_text(script.read_text().replace('[[ -c /dev/kvm ]]', 'true'))
     env['SETUP_FACTORY_GPU']='1'
     result=run(root,env)
     assert result.returncode==0,result.stderr
     log=Path(env['MOCK_LOG']).read_text()
+    assert 'install --stack-mode kvm' in log
     assert 'gpu-setup\n' in log
     assert log.index('check\n')<log.index('gpu-setup\n')<log.index('systemctl enable')
+
+
+def test_cpu_setup_does_not_activate_the_versioned_gpu_profile(tmp_path):
+    root,env=checkout(tmp_path)
+    env['SETUP_MODE']='docker'
+    assert json.loads((root/'deploy/factory-gpu.json').read_text())['enabled'] is True
+    result=run(root,env)
+    assert result.returncode==0,result.stderr
+    assert 'gpu-setup\n' not in Path(env['MOCK_LOG']).read_text()

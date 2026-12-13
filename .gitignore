@@ -9,3 +9,16 @@ __pycache__/
 *.pyc
 .maintenance.env
 /deploy/maintenance-realm.generated.json
+/deploy/factory-registry.json
+/deploy/*.json.before-*
+
+# Local patch files, application backups and superseded patch notes
+/.usm-*-patch-backup.*/
+*.patch
+*.diff
+*.orig
+*.rej
+/README-AUDIT.md
+/README-INTEGRATION.md
+/README-LIST-RESULTS.md
+/README-SUBJECT.md

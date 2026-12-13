@@ -32,6 +32,7 @@ FILES=(
  'maintenance/setup.py','mise.toml','README-FACTORY-SOURCES.md','README-FACTORY-DOCKER.md',
  'README-FACTORY-REGISTRY.md','README-FACTORY-CGROUPS.md','README-FACTORY-RESILIENCE.md',
  'README-FACTORY-RESOURCES.md','README-FACTORY-NETWORK.md','README-FACTORY-GPU.md',
+ 'deploy/factory-gpu.example.json','deploy/factory-registry.example.json',
 )
 def run(*a,check=True,**kw):return subprocess.run(list(map(str,a)),check=check,**kw)
 def get_prop(unit,key):return run('systemctl','show',unit,'-p',key,'--value',capture_output=True,text=True).stdout.strip()
@@ -154,7 +155,7 @@ def install(gpu_policy=None):
     policy_path=CONTROL/'deploy/factory-gpu.json';policy=read_policy(policy_path) if gpu_policy is None else gpu_policy
     settings={k:cfg.get(k,v) for k,v in {'FACTORY_CPUS':'0','FACTORY_MEMORY':'0','FACTORY_PIDS':'0','FACTORY_MAX_EXPANDED':'2147483648','FACTORY_MAX_FILES':'100000'}.items()}
     resource_limits(settings,policy,False);resource_limits(settings,policy,True)
-    registry_config=(ROOT/'deploy/factory-registry.json').read_bytes()
+    registry_config=helpers.operator_config('deploy/factory-registry.json').read_bytes()
     config_from(json.loads(registry_config))
     live_registry_config=CONTROL/'deploy/factory-registry.json'
     if not installed_docker and live_registry_config.is_file():
