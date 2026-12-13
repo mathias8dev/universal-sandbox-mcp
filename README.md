@@ -413,7 +413,8 @@ avant d’appliquer le profil d’activation. Une mise à jour ordinaire conserv
 la politique GPU installée.
 
 Le registre local `deploy/factory-registry.json` est ignoré par Git. Pour le
-personnaliser, partir du [modèle de registre](deploy/factory-registry.example.json),+puis appliquer le fichier relu avec `mise run setup:registry`. Sans registre
+personnaliser, partir du [modèle de registre](deploy/factory-registry.example.json),
+puis appliquer le fichier relu avec `mise run setup:registry`. Sans registre
 local, une mise à jour conserve le registre installé.
 
 ## Développement
