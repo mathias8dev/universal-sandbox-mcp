@@ -283,6 +283,7 @@ CLOUD_STORAGE = register_cloud_files(mcp, CLOUD_ROOT, META)
 CLOUD_COPIES = CloudCopies(
     CLOUD_STORAGE.root, CLOUD_STORAGE.writer,
     RunnerFiles(RUNNER, RUNNER_HEADERS, timeout_for('GATEWAY_TRANSFER_TIMEOUT')),
+    publish_catalog=CLOUD_STORAGE.catalog.publish if CLOUD_STORAGE.catalog is not None else None,
 ) if CLOUD_STORAGE is not None else None
 
 

@@ -221,9 +221,11 @@ configuration privée adaptée, hors du texte des commandes.
   et le téléchargement par lien d’artefact.
 - **Cloud** parcourt les fichiers enregistrés dans le catalogue B2.
   **Copy to Cloud** copie en arrière-plan le fichier sous son chemin relatif.
-  L’objet est relu et vérifié avant d’apparaître dans le catalogue. Répéter une
-  copie de contenu identique est possible. Un contenu différent au même
-  chemin provoque un conflit.
+  L’objet est relu et vérifié avant d’apparaître dans le catalogue. La copie
+  est terminée lorsque le catalogue de récupération est aussi publié dans B2.
+  Si cette publication échoue, relancer la copie suffit pour réessayer la
+  publication du fichier déjà vérifié. Répéter une copie de contenu identique
+  est possible. Un contenu différent au même chemin provoque un conflit.
 
 Laisser les cinq valeurs suivantes vides pour un sandbox local. Pour activer
 Cloud, les renseigner ensemble dans le `.env` privé du gateway :
@@ -245,7 +247,13 @@ reconstructions. Recréer le gateway avec la configuration Compose du mode
 installé et vérifier son endpoint.
 
 Le volume Compose `cloud-catalog` conserve le catalogue et les demandes de
-copie dans `/data/storage`. Sauvegarder ce volume avec les données cloud.
+copie dans `/data/storage`. Au démarrage, puis à chaque copie terminée, le
+gateway publie `universal-sandbox/_recovery/catalog.json` dans le bucket B2.
+Ce fichier JSON permet de retrouver les données Cloud après la perte du
+volume. Pour chaque entrée `files`, télécharger `object_key`, appliquer le
+format `codec` (`raw`, `zstd` ou `xz`), vérifier la taille `size` et le
+`sha256` des octets décodés, puis les enregistrer au chemin relatif `path`.
+Un catalogue local vierge ou incomplet ne remplace jamais celui de B2.
 Les copies sont explicites, par fichier. Prévoir de l’espace de travail
 temporaire pour les transferts.
 

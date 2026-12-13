@@ -99,6 +99,37 @@ def test_restart_retries_only_the_saved_version_and_incomplete_reads_never_publi
     storage.close()
 
 
+def test_missing_recovery_catalog_can_be_retried_without_workspace_file(tmp_path):
+    source = tmp_path / "production"
+    source.write_bytes(b"complete file")
+    runner = WorkspaceFixture(source)
+    storage = Storage(tmp_path / "catalog", namespace="test")
+    publication_attempts = []
+
+    def publish():
+        publication_attempts.append(storage.exists("production"))
+        if len(publication_attempts) == 2:
+            raise OSError("B2 catalog write interrupted")
+        return int(publication_attempts[-1])
+
+    copies = CloudCopies(tmp_path / "catalog", storage, runner, publish_catalog=publish)
+    with copies.worker():
+        copies.submit("production")
+        failed = done(copies, "production")
+        assert failed.state == CopyState.FAILED and "recovery catalog" in failed.error
+        assert failed.sha256 == hashlib.sha256(b"complete file").hexdigest()
+        assert publication_attempts == [False, True]
+
+    source.unlink()
+    with copies.worker():
+        copies.submit("production")
+        assert done(copies, "production").state == CopyState.COPIED
+        assert runner.describe_calls == 1
+        assert publication_attempts == [False, True, True, True]
+
+    storage.close()
+
+
 def test_runner_stream_compares_the_version_at_the_end(monkeypatch):
     calls = []
 

@@ -14,9 +14,12 @@ from threading import Event, Thread
 import httpx
 from mcp_storage import Conflict, Missing, Storage
 from mcp_storage.model import logical
+from opendal.exceptions import Error as ObjectStoreError
 
 LOGGER = logging.getLogger(__name__)
+CATALOG_LOGGER = logging.getLogger("uvicorn.error.cloud_catalog")
 CHUNK = 1024 * 1024
+CATALOG_RETRY_SECONDS = 30
 
 
 class CopyState(StrEnum):
@@ -148,10 +151,14 @@ class CheckedReader:
 class CloudCopies:
     """A single gateway worker drains durable copy requests from the catalog volume."""
 
-    def __init__(self, root: Path, storage: Storage, runner: RunnerFiles):
+    def __init__(
+        self, root: Path, storage: Storage, runner: RunnerFiles, *,
+        publish_catalog: Callable[[], int] | None = None,
+    ):
         self.db = root / "cloud-copies.sqlite3"
         self.storage = storage
         self.runner = runner
+        self.publish_catalog = publish_catalog
         self._stop = Event()
         self._wake = Event()
         with self._connection() as conn:
@@ -179,6 +186,15 @@ class CloudCopies:
         known = self.status(path)
         if known.copy and known.copy.state in ACTIVE:
             return known
+        if known.copy and known.copy.state == CopyState.FAILED and known.copy.sha256 is not None:
+            with self._connection() as conn:
+                conn.execute(
+                    "UPDATE copies SET state='queued', requested=?, error=NULL "
+                    "WHERE path=? AND state='failed' AND sha256 IS NOT NULL",
+                    (time.time_ns(), path),
+                )
+            self._wake.set()
+            return self.status(path)
         version = self.runner.version(path)
         with self._connection() as conn:
             conn.execute(
@@ -195,7 +211,8 @@ class CloudCopies:
     def _claim(self) -> sqlite3.Row | None:
         with self._connection() as conn:
             return conn.execute(
-                """UPDATE copies SET state='copying', received=0
+                """UPDATE copies SET state=CASE WHEN sha256 IS NULL THEN 'copying' ELSE 'verifying' END,
+                   received=CASE WHEN sha256 IS NULL THEN 0 ELSE size END
                 WHERE path=(SELECT path FROM copies WHERE state='queued' ORDER BY requested LIMIT 1)
                 AND state='queued' RETURNING *"""
             ).fetchone()
@@ -211,6 +228,12 @@ class CloudCopies:
 
     def _copy(self, row: sqlite3.Row) -> None:
         path, size = row["path"], row["size"]
+        if row["sha256"] is not None:
+            entry = self.storage.stat(path)
+            if entry.size != size or entry.sha256 != row["sha256"]:
+                raise Conflict("The Cloud destination changed before recovery catalog publication")
+            self._complete(path, size, entry.sha256)
+            return
         last_report = time.monotonic()
 
         def progress(received: int) -> None:
@@ -240,11 +263,38 @@ class CloudCopies:
                         raise WorkerStopping
                 if self.storage.stat(path).sha256 != entry.sha256:
                     raise Conflict("The Cloud destination changed during verification") from None
-            self._update(path, CopyState.COPIED, size, digest=entry.sha256)
+            self._complete(path, size, entry.sha256)
+
+    def _publish_catalog(self) -> bool:
+        if self.publish_catalog is None:
+            return True
+        try:
+            count = self.publish_catalog()
+        except (ObjectStoreError, sqlite3.Error, OSError, ValueError, KeyError, TypeError) as exc:
+            # Provider errors can contain private configuration.
+            CATALOG_LOGGER.error("Cloud recovery catalog publication failed (%s)", type(exc).__name__)
+            return False
+        CATALOG_LOGGER.info("Cloud recovery catalog published with %d files", count)
+        return True
+
+    def _complete(self, path: str, size: int, digest: str) -> None:
+        self._update(path, CopyState.VERIFYING, size, digest=digest)
+        if self._publish_catalog():
+            self._update(path, CopyState.COPIED, size, digest=digest)
+        else:
+            self._update(
+                path, CopyState.FAILED, size, digest=digest,
+                error="File verified in Cloud, but the B2 recovery catalog could not be published. Retry the copy.",
+            )
 
     def _run(self) -> None:
+        initial_catalog_pending = self.publish_catalog is not None
+        next_catalog_attempt = 0.0
         while not self._stop.is_set():
             self._wake.clear()
+            if initial_catalog_pending and time.monotonic() >= next_catalog_attempt:
+                initial_catalog_pending = not self._publish_catalog()
+                next_catalog_attempt = time.monotonic() + CATALOG_RETRY_SECONDS
             row = self._claim()
             if row is None:
                 self._wake.wait(timeout=1)
@@ -264,7 +314,7 @@ class CloudCopies:
     def worker(self) -> Iterator[None]:
         self._stop.clear()
         # The gateway runs one worker per catalog volume. Restarted work resumes
-        # from the saved source version, without retaining partially read data.
+        # from the saved source version or the already verified destination.
         with self._connection() as conn:
             conn.execute("UPDATE copies SET state='queued', received=0 WHERE state IN ('copying', 'verifying')")
         thread = Thread(target=self._run, name="workspace-cloud-copy", daemon=True)
