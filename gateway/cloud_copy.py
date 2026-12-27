@@ -7,13 +7,15 @@ import sqlite3
 import time
 from collections.abc import Iterator
 from contextlib import closing, contextmanager
-from dataclasses import asdict, dataclass
+from dataclasses import asdict, dataclass, replace
 from enum import StrEnum
 from pathlib import Path
 from threading import Event, Thread
 
 import httpx
-from mcp_storage import Conflict, Direction, Job, JobState, Missing, Storage, UploadPolicy
+from mcp_storage import (
+    Conflict, Direction, Job, JobState, Missing, RangeAccess, RangeFingerprint, RangeSource, Storage, UploadPolicy,
+)
 from mcp_storage.model import logical
 
 LOGGER = logging.getLogger(__name__)
@@ -31,16 +33,21 @@ class CopyState(StrEnum):
 ACTIVE = (CopyState.QUEUED, CopyState.COPYING, CopyState.VERIFYING)
 
 
-class SourceChanged(Exception):
+class SourceChanged(Conflict):
     pass
 
 
-class SourceUnavailable(Exception):
+class SourceUnavailable(Missing):
     pass
 
 
 class WorkerStopping(Exception):
     pass
+
+
+class CopyMode(StrEnum):
+    DIRECT = "direct"
+    SNAPSHOT = "snapshot"
 
 
 @dataclass(frozen=True)
@@ -81,11 +88,24 @@ class RunnerFiles:
     def _client(self) -> httpx.Client:
         return httpx.Client(headers=self.headers, timeout=self.timeout, trust_env=False)
 
+    def access(self, source: RangeSource) -> RangeAccess:
+        return WorkspaceRange(self, source)
+
+    @staticmethod
+    def _check_response(response: httpx.Response) -> None:
+        if response.status_code in {412, 416}:
+            raise SourceChanged("The workspace file has changed")
+        if response.status_code in {408, 429, 500, 502, 503, 504}:
+            raise ConnectionError("The runner is temporarily unavailable")
+        if not response.is_success:
+            raise SourceUnavailable("Workspace file is unavailable")
+
     @contextmanager
     def _response(self, client: httpx.Client, path: str) -> Iterator[httpx.Response]:
         with client.stream(
             "GET", self.base + "/file", params={"path": path}, headers={"Accept-Encoding": "identity"}
         ) as response:
+            self._check_response(response)
             if response.status_code != 200 or response.headers.get("content-encoding", "identity").lower() != "identity":
                 raise SourceUnavailable("Workspace file is unavailable")
             yield response
@@ -104,6 +124,7 @@ class RunnerFiles:
     def version(self, path: str) -> SourceVersion:
         with self._client() as client:
             info = client.post(self.base + "/call", json={"operation": "file_info", "arguments": {"path": path}})
+            self._check_response(info)
             if info.status_code != 200:
                 raise SourceUnavailable("Workspace file is unavailable")
             data = info.json()
@@ -123,14 +144,81 @@ class RunnerFiles:
                     raise SourceChanged("The workspace file changed during the copy")
 
 
+class _RunnerRange:
+    def __init__(self, response: httpx.Response):
+        self.chunks = response.iter_raw(64 * 1024)
+        self.pending = memoryview(b"")
+
+    def read(self, size: int, /) -> bytes:
+        if not self.pending:
+            self.pending = memoryview(next(self.chunks, b""))
+        part, self.pending = self.pending[:size], self.pending[size:]
+        return part.tobytes()
+
+
+class WorkspaceRange:
+    def __init__(self, runner: RunnerFiles, source: RangeSource):
+        self.runner, self.source = runner, source
+
+    def fingerprint(self, block_size: int) -> RangeFingerprint:
+        with self.runner._client() as client:
+            try:
+                reply = client.post(self.runner.base + "/call", json={
+                    "operation": "file_fingerprint",
+                    "arguments": {
+                        "path": self.source.locator, "revision": self.source.revision,
+                        "block_size": block_size,
+                    },
+                })
+            except httpx.TransportError as error:
+                raise ConnectionError("The runner is temporarily unavailable") from error
+            self.runner._check_response(reply)
+            data = reply.json()
+            return RangeFingerprint(data["sha256"], tuple(data["blocks"]))
+
+    @contextmanager
+    def open(self, offset: int, length: int) -> Iterator[_RunnerRange]:
+        end = offset + length - 1
+        with self.runner._client() as client:
+            try:
+                with client.stream(
+                    "GET", self.runner.base + "/file", params={"path": self.source.locator},
+                    headers={
+                        "Range": f"bytes={offset}-{end}", "If-Match": self.source.revision,
+                        "Accept-Encoding": "identity",
+                    },
+                ) as reply:
+                    self.runner._check_response(reply)
+                    if (
+                        reply.status_code != 206
+                        or reply.headers.get("etag") != self.source.revision
+                        or reply.headers.get("Content-Range") != f"bytes {offset}-{end}/{self.source.size}"
+                        or reply.headers.get("Content-Length") != str(length)
+                        or reply.headers.get("Content-Encoding", "identity").lower() != "identity"
+                    ):
+                        raise SourceChanged("The runner did not return the requested workspace revision")
+                    yield _RunnerRange(reply)
+            except httpx.TransportError as error:
+                raise ConnectionError("The workspace transfer was interrupted") from error
+
+    def verify(self) -> None:
+        try:
+            revision = self.runner.version(self.source.locator)
+        except httpx.TransportError as error:
+            raise ConnectionError("The runner is temporarily unavailable") from error
+        if revision != SourceVersion(self.source.revision, self.source.size):
+            raise SourceChanged("The workspace file has changed")
+
+
 class CloudCopies:
-    """Stage private runner files and hand their publication to the SDK job queue."""
+    """Queue versioned runner files for verified Cloud publication."""
 
     def __init__(self, root: Path, storage: Storage, runner: RunnerFiles):
         self.db = root / "cloud-copies.sqlite3"
         self.staging = root / "workspace-copies"
         self.storage = storage
         self.runner = runner
+        self.storage.jobs.register_range_source("workspace", runner.access)
         self._stop = Event()
         self._wake = Event()
         with self._connection() as conn:
@@ -139,11 +227,12 @@ class CloudCopies:
                    path TEXT PRIMARY KEY, etag TEXT NOT NULL, size INTEGER NOT NULL,
                    requested INTEGER NOT NULL, state TEXT NOT NULL, received INTEGER NOT NULL,
                    sha256 TEXT, error TEXT, destination TEXT, job_id TEXT,
-                   policy TEXT NOT NULL DEFAULT 'skip_unchanged')"""
+                   policy TEXT NOT NULL DEFAULT 'skip_unchanged', mode TEXT NOT NULL DEFAULT 'direct')"""
             )
             columns = {row["name"] for row in conn.execute("PRAGMA table_info(copies)")}
             for name, definition in (
-                ("destination", "TEXT"), ("job_id", "TEXT"), ("policy", "TEXT NOT NULL DEFAULT 'skip_unchanged'")
+                ("destination", "TEXT"), ("job_id", "TEXT"), ("policy", "TEXT NOT NULL DEFAULT 'skip_unchanged'"),
+                ("mode", "TEXT NOT NULL DEFAULT 'snapshot'"),
             ):
                 if name not in columns:
                     conn.execute(f"ALTER TABLE copies ADD COLUMN {name} {definition}")
@@ -166,25 +255,37 @@ class CloudCopies:
 
     def status(self, path: str) -> CopyResult:
         row = self._row(path)
-        return CopyResult(CopyStatus.from_row(row) if row is not None else None)
+        if row is None:
+            return CopyResult(None)
+        status = CopyStatus.from_row(row)
+        if row["mode"] == CopyMode.DIRECT and row["job_id"] and status.state == CopyState.VERIFYING:
+            try:
+                job = self.storage.jobs.status(row["job_id"])
+            except Missing:
+                pass
+            else:
+                status = replace(status, received=job.confirmed, sha256=job.sha256)
+        return CopyResult(status)
 
     @staticmethod
-    def _same_request(row: sqlite3.Row, destination: str, policy: UploadPolicy) -> bool:
-        return (row["destination"] or row["path"], row["policy"]) == (destination, policy)
+    def _same_request(row: sqlite3.Row, destination: str, policy: UploadPolicy, mode: CopyMode) -> bool:
+        return (row["destination"] or row["path"], row["policy"], row["mode"]) == (destination, policy, mode)
 
     def submit(
         self, path: str, destination: str | None = None, policy: UploadPolicy = UploadPolicy.SKIP_UNCHANGED,
+        mode: CopyMode = CopyMode.DIRECT,
     ) -> CopyResult:
         destination = logical(path if destination is None else destination)
         policy = UploadPolicy(policy)
+        mode = CopyMode(mode)
         known = self._row(path)
         if known and known["state"] in ACTIVE:
-            if not self._same_request(known, destination, policy):
+            if not self._same_request(known, destination, policy, mode):
                 raise Conflict("Another Cloud copy of this workspace file is in progress")
             return CopyResult(CopyStatus.from_row(known))
         if (
             known and known["state"] == CopyState.FAILED and known["destination"] is None
-            and known["sha256"] is not None and self._same_request(known, destination, policy)
+            and known["sha256"] is not None and self._same_request(known, destination, policy, mode)
         ):
             with self._connection() as conn:
                 conn.execute(
@@ -197,19 +298,20 @@ class CloudCopies:
         with self._connection() as conn:
             try:
                 row = conn.execute(
-                    """INSERT INTO copies(path, destination, policy, etag, size, requested, state, received)
-                    VALUES (?, ?, ?, ?, ?, ?, 'queued', 0)
+                    """INSERT INTO copies(path, destination, policy, mode, etag, size, requested, state, received)
+                    VALUES (?, ?, ?, ?, ?, ?, ?, 'queued', 0)
                     ON CONFLICT(path) DO UPDATE SET destination=excluded.destination, policy=excluded.policy,
+                    mode=excluded.mode,
                     etag=excluded.etag, size=excluded.size, requested=excluded.requested, state='queued',
                     received=0, sha256=NULL, error=NULL, job_id=NULL
                     WHERE copies.state IN ('copied', 'failed') RETURNING *""",
-                    (path, destination, policy, version.etag, version.size, time.time_ns()),
+                    (path, destination, policy, mode, version.etag, version.size, time.time_ns()),
                 ).fetchone()
             except sqlite3.IntegrityError:
                 raise Conflict("Another copy is using this Cloud destination") from None
             if row is None:
                 row = conn.execute("SELECT * FROM copies WHERE path=?", (path,)).fetchone()
-                if not self._same_request(row, destination, policy):
+                if not self._same_request(row, destination, policy, mode):
                     raise Conflict("Another Cloud copy of this workspace file is in progress")
         self._wake.set()
         return CopyResult(CopyStatus.from_row(row))
@@ -292,7 +394,20 @@ class CloudCopies:
                 raise Conflict("The Cloud destination changed before recovery catalog publication")
             if self.storage.admin.verify(path)["sha256"] != entry.sha256:
                 raise Conflict("The Cloud destination changed during verification")
-            self._finish(row)
+            self._finish(row, digest=entry.sha256)
+            return
+        if row["mode"] == CopyMode.DIRECT:
+            destination = row["destination"] or path
+            request_id = hashlib.sha256(self._stage_path(row).name.encode()).hexdigest()[:32]
+            job = self.storage.jobs.enqueue_upload(
+                destination, RangeSource("workspace", path, row["etag"], size),
+                policy=UploadPolicy(row["policy"]), request_id=request_id,
+            )
+            with self._connection() as conn:
+                conn.execute(
+                    "UPDATE copies SET state='verifying', destination=?, job_id=? WHERE path=?",
+                    (destination, job.id, path),
+                )
             return
         staged = self._stage_path(row)
         expected = row["sha256"]
@@ -311,13 +426,15 @@ class CloudCopies:
                 (destination, expected, job.id, path),
             )
 
-    def _finish(self, row: sqlite3.Row, error: str | None = None) -> None:
+    def _finish(self, row: sqlite3.Row, error: str | None = None, *, digest: str | None = None) -> None:
         state = CopyState.FAILED if error else CopyState.COPIED
         self._stage_path(row).unlink(missing_ok=True)
         with self._connection() as conn:
             conn.execute(
-                "UPDATE copies SET state=?, error=?, job_id=NULL WHERE path=?",
-                (state, error, row["path"]),
+                """UPDATE copies SET state=?, error=?, job_id=NULL,
+                   received=CASE WHEN ?='copied' THEN size ELSE received END,
+                   sha256=COALESCE(?,sha256) WHERE path=?""",
+                (state, error, state, digest, row["path"]),
             )
 
     def _run_uploads(self) -> None:
@@ -338,13 +455,16 @@ class CloudCopies:
                 except Missing:
                     self._finish(row, "The Cloud destination disappeared after verification.")
                 else:
-                    if (entry.size, entry.sha256) != (row["size"], row["sha256"]):
+                    expected = job.sha256 if row["mode"] == CopyMode.DIRECT else row["sha256"]
+                    if (entry.size, entry.sha256) != (row["size"], expected):
                         self._finish(row, "The Cloud destination changed after verification.")
                     else:
-                        self._finish(row)
+                        self._finish(row, digest=entry.sha256)
             elif job.state in {JobState.FAILED, JobState.CANCELLED}:
                 self.storage.jobs.discard_work(job.id)
-                if job.error == "Conflict" and job.policy in {UploadPolicy.SKIP_UNCHANGED, UploadPolicy.CREATE_ONLY}:
+                if job.error == "SourceChanged":
+                    error = "The workspace file has changed."
+                elif job.error == "Conflict" and job.policy in {UploadPolicy.SKIP_UNCHANGED, UploadPolicy.CREATE_ONLY}:
                     error = "A different file already exists at this Cloud path, or the destination changed."
                 elif job.error == "Conflict":
                     error = "The Cloud destination changed before verification."

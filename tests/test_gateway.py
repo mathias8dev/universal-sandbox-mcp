@@ -138,7 +138,9 @@ async def test_file_explorer_keeps_workspace_and_cloud_separate(monkeypatch, tmp
             copy_tool = tools["copy_workspace_file_to_cloud"]
             assert not copy_tool["annotations"]["readOnlyHint"]
             assert copy_tool["annotations"]["destructiveHint"]
-            assert {"destination", "policy"} <= set(copy_tool["inputSchema"]["properties"])
+            properties = copy_tool["inputSchema"]["properties"]
+            assert {"destination", "policy", "mode"} <= set(properties)
+            assert properties["mode"]["default"] == "direct"
             assert tools["cloud_copy_status"]["annotations"]["readOnlyHint"]
             pending = await rpc("tools/call", {"name": "cloud_copy_status", "arguments": {"path": "local-only.txt"}})
             assert pending["structuredContent"] == {"copy": None}

@@ -1,14 +1,18 @@
 import hashlib
+from contextlib import closing, contextmanager
+from io import BytesIO
 import sqlite3
 import threading
 import time
 from pathlib import Path
 
+import asyncio
+
 import httpx
 import pytest
-from mcp_storage import Missing, Storage, UploadPolicy
+from mcp_storage import Missing, RangeFingerprint, RangeSource, Storage, UploadPolicy
 
-from gateway.cloud_copy import CloudCopies, CopyState, RunnerFiles, SourceChanged
+from gateway.cloud_copy import CloudCopies, CopyMode, CopyState, RunnerFiles, SourceChanged
 
 
 class WorkspaceFixture:
@@ -32,6 +36,36 @@ class WorkspaceFixture:
         if hashlib.sha256(data).hexdigest() != version.etag:
             raise SourceChanged("The workspace file has changed")
         yield data[:1] if self.inject_truncation else data
+
+
+    def access(self, source: RangeSource):
+        fixture = self
+
+        class Access:
+            def fingerprint(self, block_size):
+                data = fixture.path.read_bytes()
+                self.verify()
+                return RangeFingerprint(
+                    hashlib.sha256(data).hexdigest(),
+                    tuple(
+                        hashlib.sha256(data[i : i + block_size]).hexdigest()
+                        for i in range(0, len(data), block_size)
+                    ),
+                )
+
+            @contextmanager
+            def open(self, offset, length):
+                self.verify()
+                data = fixture.path.read_bytes()[offset : offset + length]
+                with BytesIO(data[:1] if fixture.inject_truncation else data) as stream:
+                    yield stream
+
+            def verify(self):
+                assert fixture.release.wait(timeout=5)
+                if hashlib.sha256(fixture.path.read_bytes()).hexdigest() != source.revision:
+                    raise SourceChanged("The workspace file has changed")
+
+        return Access()
 
 
 def done(copies, path):
@@ -106,7 +140,7 @@ def test_adopts_an_upload_queued_before_the_gateway_persisted_its_id(tmp_path, m
     runner = WorkspaceFixture(source)
     storage = Storage(tmp_path / "catalog", namespace="test")
     copies = CloudCopies(tmp_path / "catalog", storage, runner)
-    copies.submit("production")
+    copies.submit("production", mode=CopyMode.SNAPSHOT)
     interrupted = copies._claim()
     enqueue = copies._queued_upload
 
@@ -131,6 +165,35 @@ def test_adopts_an_upload_queued_before_the_gateway_persisted_its_id(tmp_path, m
     storage.close()
 
 
+def test_direct_copy_recovers_the_same_sdk_job_after_queue_receipt_loss(tmp_path, monkeypatch):
+    source = tmp_path / "production"
+    source.write_bytes(b"complete file")
+    runner = WorkspaceFixture(source)
+    with closing(Storage(tmp_path / "catalog", namespace="test")) as storage:
+        copies = CloudCopies(tmp_path / "catalog", storage, runner)
+        copies.submit("production")
+        interrupted = copies._claim()
+        enqueue = storage.jobs.enqueue_upload
+
+        def lose_receipt(*args, **kwargs):
+            enqueue(*args, **kwargs)
+            raise sqlite3.OperationalError("simulated gateway crash")
+
+        with monkeypatch.context() as patch:
+            patch.setattr(storage.jobs, "enqueue_upload", lose_receipt)
+            with pytest.raises(sqlite3.OperationalError):
+                copies._copy(interrupted)
+
+        (scheduled,) = storage.jobs.list_jobs()
+        restarted = CloudCopies(tmp_path / "catalog", storage, runner)
+        with restarted.worker():
+            assert done(restarted, "production").state == CopyState.COPIED
+        (completed,) = storage.jobs.list_jobs()
+        assert completed.id == scheduled.id
+        assert storage.read("production") == source.read_bytes()
+        assert not copies.staging.exists()
+
+
 @pytest.mark.parametrize("policy", [UploadPolicy.VERSIONED, UploadPolicy.LATEST_ONLY])
 def test_copy_policy_controls_history_and_preserves_a_separate_destination(tmp_path, policy):
     source = tmp_path / "production"
@@ -150,7 +213,7 @@ def test_copy_policy_controls_history_and_preserves_a_separate_destination(tmp_p
         assert storage.read("production") == b"edited"
         assert storage.read("independent") == b"original"
         assert len(storage.versions.list_versions("production").entries) == int(policy == UploadPolicy.VERSIONED)
-        assert not list(copies.staging.iterdir())
+        assert not copies.staging.exists()
     storage.close()
 
 
@@ -175,3 +238,49 @@ def test_runner_stream_compares_the_version_at_the_end(monkeypatch):
     with pytest.raises(SourceChanged):
         list(runner.blocks("movie.wav", version))
     assert len(calls) == 3 and all(request.url.params["path"] == "movie.wav" for request in calls)
+
+
+@pytest.mark.anyio
+async def test_live_runner_uses_conditional_ranges_and_keeps_staging_empty(
+    tmp_path, monkeypatch, serve_app,
+):
+    from runner import app as runner_app
+    from runner import core
+
+    workspace = tmp_path / "workspace"
+    workspace.mkdir()
+    jobs = tmp_path / "jobs"
+    jobs.mkdir()
+    monkeypatch.setattr(core, "ROOT", workspace)
+    monkeypatch.setattr(core, "JOBS", jobs)
+    monkeypatch.setattr(runner_app, "RUNNER_TOKEN", "test-runner")
+    # The test suite also imports the standalone module using the runner entrypoint.
+    monkeypatch.setattr(runner_app.core, "ROOT", workspace)
+    monkeypatch.setattr(runner_app.core, "JOBS", jobs)
+    payload = b"original-render" * 100_000
+    source = workspace / "movie.wav"
+    source.write_bytes(payload)
+
+    def transfer(runner):
+        old = runner.version("movie.wav")
+        access = runner.access(RangeSource("workspace", "movie.wav", old.etag, old.size))
+        with access.open(10, 20) as part:
+            assert part.read(20) == payload[10:30]
+        with closing(Storage(tmp_path / "catalog", namespace="test")) as storage:
+            copies = CloudCopies(tmp_path / "catalog", storage, runner)
+            with copies.worker():
+                copies.submit("movie.wav")
+                receipt = done(copies, "movie.wav")
+                assert receipt.state == CopyState.COPIED
+                assert receipt.received == len(payload)
+                assert receipt.sha256 == hashlib.sha256(payload).hexdigest()
+            assert storage.read("movie.wav") == payload
+            assert not copies.staging.exists()
+        source.write_bytes(payload[::-1])
+        with pytest.raises(SourceChanged):
+            with access.open(10, 20):
+                pytest.fail("A changed revision must fail before reading any bytes")
+
+    async with serve_app(runner_app.app) as url:
+        runner = RunnerFiles(url, {"Authorization": "Bearer test-runner"}, httpx.Timeout(5))
+        await asyncio.to_thread(transfer, runner)

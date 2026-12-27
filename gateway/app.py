@@ -13,7 +13,7 @@ from mcp.server.fastmcp.exceptions import ToolError
 from mcp_storage import StorageError, UploadPolicy
 from mcp_storage.file_manager import CatalogSource, FileCopy, FileSource, register_file_manager
 from mcp.types import ToolAnnotations, CallToolResult, TextContent, ResourceLink, EmbeddedResource, BlobResourceContents
-from cloud_copy import CloudCopies, RunnerFiles, SourceUnavailable
+from cloud_copy import CloudCopies, CopyMode, RunnerFiles, SourceUnavailable
 from cloud_files import register_cloud_files
 from security import SCOPE, TokenValidator, issue_capability, check_capability, capability_claims
 
@@ -295,12 +295,13 @@ CLOUD_COPIES = CloudCopies(
 
 async def copy_workspace_file_to_cloud(
     path: str, destination: str | None = None, policy: UploadPolicy = UploadPolicy.SKIP_UNCHANGED,
+    mode: CopyMode = CopyMode.DIRECT,
 ) -> CallToolResult:
-    """Queue one workspace file. Use another destination for an independent copy. Use versioned to retain history, or latest_only to purge it after verification."""
+    """Back up one workspace file. Direct mode reads ranges; snapshot mode first makes a temporary local copy."""
     if CLOUD_COPIES is None:
         raise ToolError('Cloud storage is unavailable')
     try:
-        result = await asyncio.to_thread(CLOUD_COPIES.submit, path, destination, policy)
+        result = await asyncio.to_thread(CLOUD_COPIES.submit, path, destination, policy, mode)
     except (SourceUnavailable, StorageError) as exc:
         raise ToolError(str(exc)) from None
     except Exception:

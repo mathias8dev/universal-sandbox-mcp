@@ -20,6 +20,7 @@ FILES += (
     'gateway/Dockerfile', 'gateway/requirements.txt', 'gateway/app.py', 'gateway/security.py',
     'gateway/cloud_files.py', 'gateway/cloud_copy.py', 'gateway/cloud_catalog.py',
     'maintenance/template/Dockerfile', 'maintenance/template/requirements.txt', 'maintenance/template/app.py',
+    'runner/app.py', 'runner/core.py',
 )
 # The GPU policy is applied separately by setup:gpu after a hardware probe.
 OPERATOR_CONFIG = ('deploy/factory-registry.json',)

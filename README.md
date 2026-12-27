@@ -98,7 +98,7 @@ Pour contrôler l’installation et la connexion OAuth de bout en bout, lancez
 
 Dans `open_file_manager`, **Local** affiche le contenu réel de `/workspace`.
 **Cloud** affiche les fichiers sauvegardés dans Backblaze B2 par
-[mcp-storage v0.5.0](https://github.com/mathias8dev/mcp-storage/releases/tag/v0.5.0).
+[mcp-storage v0.6.0](https://github.com/mathias8dev/mcp-storage/releases/tag/v0.6.0).
 
 ### Activer Cloud
 
@@ -121,7 +121,7 @@ local, laissez les cinq valeurs vides.
 
 ### Copier et versionner
 
-Le bouton **Copy to Cloud** copie un fichier au même chemin relatif. Il
+Le bouton **Copy to Cloud** envoie un fichier au même chemin relatif. Il
 réutilise une copie identique vérifiée et signale un conflit si le contenu
 diffère. Pour choisir un autre chemin ou une autre politique, utilisez
 `copy_workspace_file_to_cloud` avec `destination` et `policy`.
@@ -147,9 +147,16 @@ mettre à jour un rendu Cloud en gardant son historique.
 Interrogez `cloud_copy_status` avec `path="projet/rendu.mp4"`. Le statut
 `copied` confirme la vérification du fichier et de sa référence dans B2.
 Interrogez `storage_list_versions` avec le chemin Cloud
-`productions/rendu.mp4` pour retrouver les révisions. La préparation utilise
-de l’espace sur le volume `cloud-catalog`. Le SDK reprend l’envoi depuis
-le fichier préparé après une interruption.
+`productions/rendu.mp4` pour retrouver les révisions.
+
+Le mode `direct` par défaut calcule les empreintes dans le runner et lit ses
+plages pour les envoyer à B2 au format brut. Le volume `cloud-catalog` conserve
+le catalogue et les informations de reprise. Après une interruption, le SDK
+reprend les parties manquantes si la version source est toujours disponible.
+
+Choisissez `mode="snapshot"` pour figer la source dans une copie temporaire
+avant l’envoi. Ce mode utilise de l’espace sur le volume `cloud-catalog` et
+conserve la compression automatique.
 
 ### Retrouver le catalogue Cloud
 
@@ -207,12 +214,15 @@ Depuis le checkout opérateur, relisez les changements puis lancez
 `/opt/universal-sandbox/control`. Dans Maintenance, appelez ensuite
 `rebuild_service` avec `service="gateway"` ou `service="runner"`.
 Suivez la tâche avec `job_status`, puis lancez `mise run verify:e2e`.
+Pour activer l’envoi Cloud direct sur une installation existante, reconstruisez
+d’abord le runner pour installer la vérification des révisions, puis le gateway.
+En mode KVM, la reconstruction du runner redémarre la VM.
 
 | Données à retrouver | Emplacement ou méthode de sauvegarde |
 | --- | --- |
 | Workspace Docker | Volume Compose `workspace`. |
 | Système et workspace KVM | Volume `vm-disk`. `create_kvm_snapshot` arrête la VM pendant la copie. |
-| Sauvegardes Cloud | Objets et références dans B2. Le volume `cloud-catalog` conserve le catalogue local et les copies en cours. |
+| Sauvegardes Cloud | Objets et références dans B2. Le volume `cloud-catalog` conserve le catalogue, les transferts en cours et les fichiers temporaires du mode `snapshot`. |
 | Connexions OAuth | Volumes PostgreSQL `auth-db` et `maintenance-db`, avec la configuration privée de l’installation. |
 | Données d’un MCP enfant | Volume `/data` si `persistent_data=true`, ou dépôt Restic si configuré. |
 
@@ -244,6 +254,10 @@ SANDBOX_WORKSPACE="$test_data/workspace" SANDBOX_STATE="$test_data/state" \
 Installez `tmux` pour le test de terminal et `restic` pour les tests de
 sauvegarde. `mise run verify:docker` vérifie la Factory avec des ressources
 de test.
+
+Pour qualifier une modification conjointe du gateway et du SDK avant sa
+publication, utilisez le checkout voisin de `mcp-storage` en ajoutant
+`PYTHONPATH="$PWD/../mcp-storage/src"` à la commande de tests.
 
 ## Référence des commandes
 
@@ -300,7 +314,7 @@ Les chemins `storage_*` désignent le catalogue Cloud. La source de
 
 | Outil | Arguments | Cas d’usage |
 | --- | --- | --- |
-| `copy_workspace_file_to_cloud` | `path`, `destination=null`, `policy="skip_unchanged"` | Sauvegardez un résultat au même chemin ou choisissez un autre nom et une politique de [versioning](#copier-et-versionner). |
+| `copy_workspace_file_to_cloud` | `path`, `destination=null`, `policy="skip_unchanged"`, `mode="direct"` | Sauvegardez un résultat par plages ou choisissez le mode `snapshot` pour figer la source. Les politiques de [versioning](#copier-et-versionner) s’appliquent aux deux modes. |
 | `cloud_copy_status` | `path` de la source | Attendez `copied` pour confirmer la sauvegarde et retrouver le chemin Cloud dans `copy.path`. |
 | `storage_list_files` | `directory=""`, `search=null`, `archived=false`, `cursor=null`, `limit=100` | Parcourez un dossier ou recherchez un nom. Continuez avec `next_cursor`. |
 | `storage_file_info` | `path` | Obtenez la taille, l’encodage et le SHA-256 d’une sauvegarde. |
