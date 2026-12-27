@@ -1,11 +1,12 @@
 import hashlib
+import sqlite3
 import threading
 import time
 from pathlib import Path
 
 import httpx
 import pytest
-from mcp_storage import Missing, Storage
+from mcp_storage import Missing, Storage, UploadPolicy
 
 from gateway.cloud_copy import CloudCopies, CopyState, RunnerFiles, SourceChanged
 
@@ -99,34 +100,57 @@ def test_restart_retries_only_the_saved_version_and_incomplete_reads_never_publi
     storage.close()
 
 
-def test_missing_recovery_catalog_can_be_retried_without_workspace_file(tmp_path):
+def test_adopts_an_upload_queued_before_the_gateway_persisted_its_id(tmp_path, monkeypatch):
     source = tmp_path / "production"
     source.write_bytes(b"complete file")
     runner = WorkspaceFixture(source)
     storage = Storage(tmp_path / "catalog", namespace="test")
-    publication_attempts = []
+    copies = CloudCopies(tmp_path / "catalog", storage, runner)
+    copies.submit("production")
+    interrupted = copies._claim()
+    enqueue = copies._queued_upload
 
-    def publish():
-        publication_attempts.append(storage.exists("production"))
-        if len(publication_attempts) == 2:
-            raise OSError("B2 catalog write interrupted")
-        return int(publication_attempts[-1])
+    def lose_receipt(*args, **kwargs):
+        enqueue(*args, **kwargs)
+        raise sqlite3.OperationalError("simulated gateway crash")
 
-    copies = CloudCopies(tmp_path / "catalog", storage, runner, publish_catalog=publish)
-    with copies.worker():
-        copies.submit("production")
-        failed = done(copies, "production")
-        assert failed.state == CopyState.FAILED and "recovery catalog" in failed.error
-        assert failed.sha256 == hashlib.sha256(b"complete file").hexdigest()
-        assert publication_attempts == [False, True]
-
+    with monkeypatch.context() as patch:
+        patch.setattr(copies, "_queued_upload", lose_receipt)
+        with pytest.raises(sqlite3.OperationalError):
+            copies._copy(interrupted)
+    (scheduled,) = storage.jobs.list_jobs()
+    assert copies.status("production").copy.state == CopyState.COPYING
     source.unlink()
-    with copies.worker():
-        copies.submit("production")
-        assert done(copies, "production").state == CopyState.COPIED
-        assert runner.describe_calls == 1
-        assert publication_attempts == [False, True, True, True]
+    restarted = CloudCopies(tmp_path / "catalog", storage, runner)
+    with restarted.worker():
+        assert done(restarted, "production").state == CopyState.COPIED
+    (completed,) = storage.jobs.list_jobs()
+    assert completed.id == scheduled.id
+    assert storage.read("production") == b"complete file"
+    assert not list(restarted.staging.iterdir())
+    storage.close()
 
+
+@pytest.mark.parametrize("policy", [UploadPolicy.VERSIONED, UploadPolicy.LATEST_ONLY])
+def test_copy_policy_controls_history_and_preserves_a_separate_destination(tmp_path, policy):
+    source = tmp_path / "production"
+    source.write_bytes(b"original")
+    runner = WorkspaceFixture(source)
+    storage = Storage(tmp_path / "catalog", namespace="test")
+    copies = CloudCopies(tmp_path / "catalog", storage, runner)
+    with copies.worker():
+        copies.submit("production", "independent", UploadPolicy.CREATE_ONLY)
+        assert done(copies, "production").path == "independent"
+        assert storage.read("independent") == b"original"
+        copies.submit("production", policy=policy)
+        assert done(copies, "production").state == CopyState.COPIED
+        source.write_bytes(b"edited")
+        copies.submit("production", policy=policy)
+        assert done(copies, "production").state == CopyState.COPIED
+        assert storage.read("production") == b"edited"
+        assert storage.read("independent") == b"original"
+        assert len(storage.versions.list_versions("production").entries) == int(policy == UploadPolicy.VERSIONED)
+        assert not list(copies.staging.iterdir())
     storage.close()
 
 

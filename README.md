@@ -1,88 +1,25 @@
 # Universal Sandbox MCP
 
-Universal Sandbox donne à un client MCP, comme ChatGPT, accès à un environnement
-Linux persistant pour développer, exécuter des scripts et produire des fichiers.
-Un second MCP, **Maintenance**, permet à l’opérateur de contrôler l’installation
-et de déployer ses propres MCP sur le même hôte.
+Universal Sandbox donne à ChatGPT ou à un autre client MCP un environnement
+Linux persistant pour développer et produire des fichiers dans `/workspace`.
+Le MCP **Maintenance** gère l’installation et déploie les MCP enfants.
 
-- [Comprendre l’architecture](#architecture)
-- [Installer et vérifier le service](#installation-neuve)
-- [Connecter un client et utiliser le sandbox](#connexion-et-premier-test)
-- [Activer le stockage Cloud](#explorateur-local-et-cloud)
-- [Déployer un MCP enfant](#déployer-un-mcp-enfant)
-- [Exploiter, sauvegarder et mettre à jour](#exploitation-et-sauvegardes)
+[Installer](#installer) · [Utiliser](#connecter-et-utiliser) ·
+[Sauvegarder dans le Cloud](#explorateur-local-et-cloud) ·
+[Déployer un MCP enfant](#déployer-un-mcp-enfant) ·
+[Mettre à jour et dépanner](#mettre-à-jour-et-sauvegarder) ·
+[Référence des commandes](#référence-des-commandes)
 
-## Architecture
+Le **gateway** authentifie les demandes et les transmet au **runner**, qui
+exécute les commandes. **Maintenance** a sa propre connexion OAuth et reste
+le point d’entrée pour diagnostiquer ou reconstruire un service.
 
-```mermaid
-flowchart LR
-    Client["Client MCP"] --> Tunnel["Cloudflare Tunnel"]
-    Tunnel --> Gateway["Gateway Sandbox"]
-    Tunnel --> Maint["Maintenance et proxy des MCP enfants"]
-    Tunnel --> Auth["Proxys OAuth"]
-    Auth --> KC["Deux realms Keycloak et leurs bases PostgreSQL"]
-    Gateway --> Runner["Runner Docker, Docker NVIDIA ou VM KVM"]
-    Runner --> Workspace["/workspace et état des tâches"]
-    Gateway --> Storage["Catalogue local et Backblaze B2 facultatif"]
-    Maint --> Admin["Superviseur admin sur l’hôte"]
-    Maint --> Broker["Broker Docker de la Factory"]
-    Broker --> Child["Conteneurs enfants et volumes /data"]
-```
+## Installer
 
-| Composant | Rôle |
-| --- | --- |
-| [Gateway](gateway/) | Expose `/mcp`, valide OAuth et transmet les commandes au runner sur un réseau privé. Il sert aussi les liens temporaires d’artefacts et l’explorateur de fichiers. |
-| [Runner](runner/) et [mode KVM](kvm/) | Exécutent Bash, Python, les tâches de fond et les terminaux dans l’environnement Linux. Le répertoire habituel de travail est `/workspace`. |
-| [Maintenance](maintenance/) | Expose un autre `/mcp`. Le superviseur admin exécute des opérations définies sur la stack principale. La Factory construit, teste, publie et rétablit les révisions des MCP enfants via un broker Docker local. |
-| [Compose](compose.yml) et [configuration](deploy/) | Assemblent les services, réseaux, proxys OAuth et volumes. Les deux stacks d’authentification possèdent chacune leur Keycloak et leur base PostgreSQL. |
-| [Scripts](scripts/) et [tests](tests/) | Installent, vérifient et mettent à jour les composants. Le checkout de l’opérateur fournit les sources. L’installation de contrôle réside dans `/opt/universal-sandbox/control`. |
-
-Le compte propriétaire du sandbox dispose d’un terminal root **dans le runner**.
-Réserver ce compte aux personnes autorisées à lire, modifier et supprimer ses
-fichiers. Utiliser un hôte dédié pour exécuter du code non fiable. En Docker,
-le runner partage le noyau de l’hôte. Choisir KVM pour isoler aussi le noyau et
-limiter les accès réseau du runner aux destinations nécessaires. Les dossiers
-de projet partagent le même environnement.
-
-## Installation neuve
-
-### 1. Préparer l’hôte et le domaine
-
-- Un hôte Linux avec systemd, un compte opérateur avec `sudo`, Git, Bash,
-  `curl`, Python 3.12 ou plus récent et le module `venv` (paquet
-  `python3-venv` sur Debian ou Ubuntu).
-- Docker Engine, Buildx et Docker Compose **2.30 ou plus récent** pour
-  utiliser toutes les variantes. Vérifier `sudo docker info`,
-  `sudo docker compose version` et `sudo docker buildx version`.
-  [Installation de Docker Engine](https://docs.docker.com/engine/install/) ·
-  [Champ Compose `gpus`](https://docs.docker.com/reference/compose-file/services/#gpus)
-- Un domaine géré par Cloudflare pour le parcours avec tunnel nommé, un compte
-  autorisé à administrer les tunnels et le DNS de la zone, et un navigateur
-  pour valider la connexion. Installer `cloudflared` sur l’hôte au préalable
-  ou accepter son installation APT au moment du setup.
-  [Installation de cloudflared](https://developers.cloudflare.com/cloudflare-one/networks/connectors/cloudflare-tunnel/downloads/) ·
-  [Gestion locale des tunnels](https://developers.cloudflare.com/cloudflare-one/networks/connectors/cloudflare-tunnel/do-more-with-tunnels/local-management/tunnel-useful-commands/)
-- Prévoir de la place pour les images, les volumes, les modèles et les rendus.
-  En mode KVM, le disque virtuel par défaut fait **100 Gio** et son allocation
-  sur l’hôte augmente avec l’utilisation. Budgéter séparément les sauvegardes.
-
-Choisir le mode **du runner principal**. La Factory des MCP enfants utilise
-Docker sur l’hôte dans chacun de ces modes.
-
-| Mode | Usage | Prérequis supplémentaire |
-| --- | --- | --- |
-| `docker` | Installation standard CPU | Aucun |
-| `gpu` | Runner Docker avec accès aux GPU NVIDIA | Pilote NVIDIA et NVIDIA Container Toolkit configurés pour Docker |
-| `kvm` | VM Ubuntu x86-64 dédiée au runner | Hôte x86-64, virtualisation activée et périphérique `/dev/kvm` |
-
-Les MCP enfants peuvent utiliser le GPU indépendamment du mode du runner.
-L’installation neuve le laisse désactivé. L’opérateur peut l’activer après
-vérification NVIDIA CDI. [Configuration GPU de la Factory](README-FACTORY-GPU.md)
-
-### 2. Lancer l’installation
-
-Sur un hôte sans installation de contrôle existante, depuis un checkout de
-confiance, sous le compte de l’opérateur :
+Prévoyez un hôte Linux avec systemd, Git, Python 3.12 et venv, un compte avec
+`sudo`, Docker Engine, Buildx et Docker Compose 2.30 ou plus récent. Pour un
+tunnel nommé, utilisez un domaine géré par Cloudflare et un compte autorisé à
+gérer le DNS et les tunnels.
 
 ```bash
 git clone https://github.com/mathias8dev/universal-sandbox-mcp.git
@@ -90,145 +27,86 @@ cd universal-sandbox-mcp
 bash scripts/setup-all.sh
 ```
 
-`mise run setup` est équivalent si vous utilisez [mise](https://mise.jdx.dev/).
-Le script demande les droits `sudo` pour Docker et systemd. En mode `named`,
-l’opérateur autorise Cloudflare dans son navigateur, puis le script configure
-deux tunnels. Une installation existante relève de la procédure de
-[mise à jour](#mettre-à-jour-une-installation-existante).
+Le script configure Docker, OAuth, Maintenance et les tunnels. Pour une
+première installation, choisissez `docker` et le mode de tunnel `named`.
+Le mode d’exécution concerne le runner principal. Les MCP enfants s’exécutent
+dans Docker sur l’hôte.
 
-Pour un premier déploiement CPU, choisir `docker` et `named`. Fournir un
-nom comme `sandbox.example.com` en remplaçant `example.com` par votre zone.
-Ci-dessous, les quatre noms déduits et leurs ports par défaut.
-
-| Nom public | Origine sur l’hôte | Usage |
-| --- | --- | --- |
-| `sandbox.example.com` | `http://127.0.0.1:18765` | MCP principal, artefacts et uploads |
-| `auth-sandbox.example.com` | `http://127.0.0.1:18766` | OAuth du realm `sandbox` |
-| `maintenance-sandbox.example.com` | `http://127.0.0.1:18775` | MCP Maintenance |
-| `auth-maintenance-sandbox.example.com` | `http://127.0.0.1:18776` | OAuth du realm `maintenance` |
-| `*.example.com`, facultatif | `http://127.0.0.1:18775` | Noms `mcp-<nom>.example.com` des enfants |
-
-Le port local **8786** sert au Keycloak de maintenance. Garder ce port, les
-bases et le runner privés. Valider le wildcard seulement si la zone permet
-de router les sous-domaines sans entrée DNS explicite vers la Factory.
-Pour publier des enfants sans wildcard, créer une route HTTPS individuelle
-vers l’origine Maintenance pour chaque `mcp-<nom>.<zone>`. Vérifier que
-le certificat public couvre chaque nom utilisé.
-
-Le setup génère `.env` et le realm principal, lance la stack Compose,
-installe le superviseur, le broker et la Factory, puis lance la stack
-d’authentification indépendante. Il vérifie d’abord les services en local
-et, en mode nommé, les routes publiques. Les deux configurations de realm
-et les secrets sont générés sur place.
-
-### 3. Utiliser un tunnel existant ou automatiser le setup
-
-En mode `manual`, renseigner les quatre noms et `SETUP_FACTORY_ZONE`.
-Après l’installation, créer les routes du tableau dans votre tunnel en
-conservant les noms et ports choisis. Exemple pour un setup CPU sans
-interaction sur les noms, après avoir remplacé le domaine :
-
-```bash
-SETUP_MODE=docker \
-SETUP_TUNNEL_MODE=manual \
-SETUP_MCP_HOST=sandbox.example.com \
-SETUP_AUTH_HOST=auth-sandbox.example.com \
-SETUP_MAINT_HOST=maintenance-sandbox.example.com \
-SETUP_MAINT_AUTH_HOST=auth-maintenance-sandbox.example.com \
-SETUP_FACTORY_ZONE=example.com \
-bash scripts/setup-all.sh
-```
-
-`bash scripts/setup-all.sh --help` liste les variables de ports, le callback
-OAuth et les options de tunnel et de watchdog. En mode non interactif, choisir
-explicitement `SETUP_TUNNEL_MODE=named` pour provisionner des tunnels nommés.
-`SETUP_TUNNEL_WILDCARD=1` donne l’accord pour créer le wildcard.
-`mise run setup:tunnel` reprend la configuration des tunnels nommés à partir
-d’une installation existante.
-
-### 4. Vérifier le déploiement
-
-Depuis le checkout opérateur :
-
-```bash
-sudo python3 scripts/check-maintenance.py
-sudo python3 scripts/check-maintenance.py --public
-sudo /opt/universal-sandbox/maintenance-venv/bin/python scripts/check-mcp-integration.py
-```
-
-- Le premier contrôle examine l’installation locale. Le deuxième vérifie
-  les métadonnées OAuth publiques et le refus attendu sans jeton.
-- Le dernier ouvre un parcours OAuth réel dans le navigateur pour les deux
-  realms, vérifie l’isolation des jetons, initialise MCP et appelle des outils
-  de test. L’équivalent est `mise run verify:e2e`.
-- Tester ensuite depuis le client MCP lui-même. La connexion dépend aussi des
-  droits de création d’apps et des réglages du compte ou de l’espace ChatGPT.
-  [Connexion des serveurs MCP personnalisés dans ChatGPT](https://help.openai.com/en/articles/12584461-connecting-custom-mcp-servers-in-chatgpt)
-
-Si la vérification publique échoue, contrôler les origines et les ports, les
-journaux de `universal-sandbox-tunnel@primary.service` et
-`universal-sandbox-tunnel@maintenance.service`, puis le nom et le TLS publics.
-Un HTTP 403 explicitement attribué à Browser Integrity Check peut se traiter
-par une règle Cloudflare limitée aux noms affectés. Conserver OAuth et les
-autres protections. [Browser Integrity Check](https://developers.cloudflare.com/waf/tools/browser-integrity-check/)
-
-Pour un échec local, consulter l’état Compose et les journaux
-`universal-sandbox-admin.service`, `universal-sandbox-factory.service` et
-`universal-sandbox-docker-broker.service`. Après une installation partielle,
-identifier l’étape qui a échoué avant de relancer. Le setup protège les
-fichiers générés et le répertoire de contrôle déjà présents.
-
-## Connexion et premier test
-
-Ajouter les deux serveurs MCP via **Plugins** dans ChatGPT, ou dans un autre
-client prenant en charge Streamable HTTP et OAuth. Configurer le callback
-exact fourni par le client si celui-ci diffère du callback ChatGPT choisi
-par défaut lors du setup. Autoriser `offline_access` pour le rafraîchissement
-des jetons lorsque le client le demande.
-
-| MCP | URL, avec votre domaine | Client OAuth | Compte Keycloak | Fichier privé |
-| --- | --- | --- | --- | --- |
-| Sandbox | `https://sandbox.example.com/mcp` | `sandbox-chatgpt` | `sandbox-owner` | `.env`, valeurs `OIDC_CLIENT_SECRET` et `OWNER_PASSWORD` |
-| Maintenance | `https://maintenance-sandbox.example.com/mcp` | `maintenance-chatgpt` | `maintenance-owner` | `/opt/universal-sandbox/control/.maintenance.env`, valeurs `MAINT_OIDC_CLIENT_SECRET` et `MAINT_OWNER_PASSWORD` |
-
-Lire ces valeurs localement. Les liens d’upload, d’export ou d’artefacts signés
-donnent accès par possession du lien jusqu’à leur expiration.
-
-Demander d’abord au Sandbox « Affiche le dossier courant et l’espace disque ».
-Demander à Maintenance « Affiche l’état de l’infrastructure ». On peut ensuite
-utiliser les outils suivants.
-
-| Besoin | Outils |
+| Mode | Usage |
 | --- | --- |
-| Lancer une commande | `execute_command`, `execute_python` |
-| Laisser tourner un traitement | `start_job`, `get_job_status` avec offsets des journaux, `cancel_job` |
-| Travailler dans un terminal | `open_terminal`, `send_terminal`, `read_terminal`, `close_terminal` |
-| Manipuler les fichiers | `create_workspace`, `list_files`, `read_file`, `write_file`, `open_file_manager` |
-| Transférer un résultat | `create_upload_url` pour envoyer un fichier, `publish_artifact` pour donner un accès temporaire au résultat |
+| `docker` | Runner standard sur CPU. |
+| `gpu` | Runner avec accès aux GPU NVIDIA. Il requiert le NVIDIA Container Toolkit pour Docker. |
+| `kvm` | Runner dans une VM Ubuntu x86-64. Il requiert `/dev/kvm` et utilise un disque virtuel de 100 Gio par défaut. |
 
-Pour transférer un dossier, créer une archive dans `/workspace` et publier
-l’archive. Garder les sorties volumineuses dans des fichiers et demander
-leur téléchargement. Les journaux de commandes et de tâches peuvent
-contenir leurs arguments et leur sortie. Passer les secrets par une
-configuration privée adaptée, hors du texte des commandes.
+Pour réutiliser un tunnel, choisissez `manual` et reliez les noms configurés
+aux origines affichées par le setup. Les ports par défaut sont les suivants.
+
+| Service | Origine locale |
+| --- | --- |
+| Sandbox | `http://127.0.0.1:18765` |
+| OAuth Sandbox | `http://127.0.0.1:18766` |
+| Maintenance et MCP enfants | `http://127.0.0.1:18775` |
+| OAuth Maintenance | `http://127.0.0.1:18776` |
+
+`bash scripts/setup-all.sh --help` liste les variables d’installation et les
+options de tunnel. En mode manuel, routez chaque nom public vers son origine.
+Pour publier les MCP enfants, routez aussi leurs noms `mcp-<nom>.<domaine>`
+vers Maintenance ou activez le wildcard au setup.
+
+Les commandes `mise run` utilisent [mise](https://mise.jdx.dev/). Leurs
+équivalents sont dans [mise.toml](mise.toml).
+
+Le compte Sandbox donne accès à un terminal root dans le runner. Réservez-le
+aux personnes autorisées à gérer le workspace et utilisez un hôte dédié pour
+exécuter des projets non fiables.
+
+## Connecter et utiliser
+
+Ajoutez ces serveurs dans un client MCP compatible Streamable HTTP et OAuth,
+en remplaçant les domaines par ceux de votre installation.
+
+| MCP | URL | Client OAuth | Compte |
+| --- | --- | --- | --- |
+| Sandbox | `https://sandbox.example.com/mcp` | `sandbox-chatgpt` | `sandbox-owner` |
+| Maintenance | `https://maintenance-sandbox.example.com/mcp` | `maintenance-chatgpt` | `maintenance-owner` |
+
+Les valeurs `OIDC_CLIENT_SECRET` et `OWNER_PASSWORD` sont dans le `.env`
+du checkout pour Sandbox. Pour Maintenance, cherchez les variables
+`MAINT_OIDC_CLIENT_SECRET` et `MAINT_OWNER_PASSWORD` dans
+`/opt/universal-sandbox/control/.maintenance.env`. Utilisez l’URI de callback
+exacte indiquée par votre client.
+
+Pour un premier essai, demandez au Sandbox « Affiche le dossier courant et
+l’espace disque », puis à Maintenance « Affiche l’état de l’infrastructure ».
+
+| Je veux… | Outil |
+| --- | --- |
+| Lancer une commande dans `/workspace` | `execute_command` |
+| Lancer un traitement long et lire sa sortie | `start_job`, puis `get_job_status` avec l’identifiant retourné |
+| Parcourir les dossiers et prévisualiser un fichier | `open_file_manager` |
+| Envoyer un fichier depuis mon ordinateur | `create_upload_url`, puis `curl --fail -T fichier 'URL_REÇUE'` |
+| Récupérer un résultat sur mon ordinateur | `publish_artifact` sur le fichier ou l’archive à télécharger |
+
+Toute personne qui possède un lien d’envoi ou de téléchargement peut
+l’utiliser jusqu’à son expiration. Pour conserver un résultat après la perte
+du workspace, faites-en une copie Cloud.
+
+Pour contrôler l’installation et la connexion OAuth de bout en bout, lancez
+`mise run maintenance-check` puis `mise run verify:e2e`.
 
 ## Explorateur Local et Cloud
 
-`open_file_manager` ouvre l’explorateur fourni par le SDK
-[mcp-storage](https://github.com/mathias8dev/mcp-storage).
+Dans `open_file_manager`, **Local** affiche le contenu réel de `/workspace`.
+**Cloud** affiche les fichiers sauvegardés dans Backblaze B2 par
+[mcp-storage v0.5.0](https://github.com/mathias8dev/mcp-storage/releases/tag/v0.5.0).
 
-- **Local** parcourt le `/workspace` réel du runner. Il offre un aperçu texte
-  et le téléchargement par lien d’artefact.
-- **Cloud** parcourt les fichiers enregistrés dans le catalogue B2.
-  **Copy to Cloud** copie en arrière-plan le fichier sous son chemin relatif.
-  L’objet est relu et vérifié avant d’apparaître dans le catalogue. La copie
-  est terminée lorsque le catalogue de récupération est aussi publié dans B2.
-  Si cette publication échoue, relancer la copie suffit pour réessayer la
-  publication du fichier déjà vérifié. Répéter une copie de contenu identique
-  est possible. Un contenu différent au même chemin provoque un conflit.
+### Activer Cloud
 
-Laisser les cinq valeurs suivantes vides pour un sandbox local. Pour activer
-Cloud, les renseigner ensemble dans le `.env` privé du gateway :
+Renseignez ces cinq valeurs dans le `.env` privé du gateway. `ENDPOINT` est
+l’origine HTTPS compatible S3. Utilisez un bucket privé et une clé limitée au
+préfixe `universal-sandbox/`, avec les droits de lecture, d’écriture et de
+nettoyage. Si vous reconstruisez via Maintenance, utilisez le `.env` sous
+`/opt/universal-sandbox/control`.
 
 ```dotenv
 UNIVERSAL_SANDBOX_B2_BUCKET_NAME=
@@ -238,194 +116,121 @@ UNIVERSAL_SANDBOX_B2_KEY_ID=
 UNIVERSAL_SANDBOX_B2_APPLICATION_KEY=
 ```
 
-L’endpoint est l’origine HTTPS de l’API compatible S3. Utiliser un bucket
-privé, une clé limitée au périmètre `universal-sandbox/` et les droits de
-lecture, d’écriture et de nettoyage des versions requises. Mettre aussi à jour
-les réglages du gateway dans le `.env` installé sous
-`/opt/universal-sandbox/control` si vous utilisez Maintenance pour les
-reconstructions. Recréer le gateway avec la configuration Compose du mode
-installé et vérifier son endpoint.
+Reconstruisez le gateway avec `rebuild_service` depuis Maintenance. En mode
+local, laissez les cinq valeurs vides.
 
-Le volume Compose `cloud-catalog` conserve le catalogue et les demandes de
-copie dans `/data/storage`. Au démarrage, puis à chaque copie terminée, le
-gateway publie `universal-sandbox/_recovery/catalog.json` dans le bucket B2.
-Ce fichier JSON permet de retrouver les données Cloud après la perte du
-volume. Pour chaque entrée `files`, télécharger `object_key`, appliquer le
-format `codec` (`raw`, `zstd` ou `xz`), vérifier la taille `size` et le
-`sha256` des octets décodés, puis les enregistrer au chemin relatif `path`.
-Un catalogue local vierge ou incomplet ne remplace jamais celui de B2.
-Les copies sont explicites, par fichier. Prévoir de l’espace de travail
-temporaire pour les transferts.
+### Copier et versionner
+
+Le bouton **Copy to Cloud** copie un fichier au même chemin relatif. Il
+réutilise une copie identique vérifiée et signale un conflit si le contenu
+diffère. Pour choisir un autre chemin ou une autre politique, utilisez
+`copy_workspace_file_to_cloud` avec `destination` et `policy`.
+
+| Politique | Résultat |
+| --- | --- |
+| `skip_unchanged` | Réutilise un contenu identique. Un contenu différent au même chemin déclenche un conflit. |
+| `create_only` | Crée une sauvegarde à un chemin libre. |
+| `versioned` | Conserve les anciennes révisions du même fichier. |
+| `latest_only` | Retire l’historique de ce chemin après vérification de la dernière copie. |
+
+Par exemple, appelez `copy_workspace_file_to_cloud` avec ces arguments pour
+mettre à jour un rendu Cloud en gardant son historique.
+
+```json
+{
+  "path": "projet/rendu.mp4",
+  "destination": "productions/rendu.mp4",
+  "policy": "versioned"
+}
+```
+
+Interrogez `cloud_copy_status` avec `path="projet/rendu.mp4"`. Le statut
+`copied` confirme la vérification du fichier et de sa référence dans B2.
+Interrogez `storage_list_versions` avec le chemin Cloud
+`productions/rendu.mp4` pour retrouver les révisions. La préparation utilise
+de l’espace sur le volume `cloud-catalog`. Le SDK reprend l’envoi depuis
+le fichier préparé après une interruption.
+
+### Retrouver le catalogue Cloud
+
+Le catalogue local et les demandes de copie sont dans `/data/storage`, sur
+le volume `cloud-catalog`. Après perte du volume, le gateway peut reconstruire
+l’arborescence et l’historique à partir des références B2 sous
+`universal-sandbox/_mcs/v1/`.
+
+Avant la première montée de version d’un gateway existant, sauvegardez son
+catalogue SQLite avec le gateway arrêté. La migration vérifie les entrées de
+l’ancien `_recovery/catalog.json` et les objets B2. Si seul cet ancien export
+est encore disponible, chaque entrée donne `path`, `object_key`, `codec`,
+`size` et `sha256` pour retrouver et vérifier son fichier.
+
+Après une purge volontaire de B2, définissez par exemple
+`UNIVERSAL_SANDBOX_CATALOG_SUBDIR=cloud-v05` pour créer un nouveau catalogue
+dans le même volume tout en conservant l’ancien répertoire.
 
 ## Déployer un MCP enfant
 
-La Factory accepte un ZIP de sources dont le `Dockerfile` se trouve à la
-racine. L’application doit servir Streamable HTTP sur `/mcp`, écouter sur
-`0.0.0.0` au port déclaré et accepter le nom fourni dans `PUBLIC_HOST`.
-Déployer uniquement des sources dont le propriétaire a autorisé
-l’utilisation. Garder les secrets, répertoires de données et dépendances
-locales hors du ZIP.
+Depuis le dépôt, assemblez le [modèle Python](maintenance/template/) avec `zip`.
 
-### Exemple complet avec le modèle Python
+```bash
+archive="$(mktemp -d)/exemple.zip"
+(cd maintenance/template && zip "$archive" Dockerfile app.py requirements.txt)
+```
 
-1. Installer `zip` si nécessaire. Depuis la racine du dépôt, créer une archive
-   du [modèle Python](maintenance/template/), qui expose `ping` et les outils
-   de stockage.
+1. Dans Maintenance, appelez `prepare_mcp_upload` avec `name="exemple"`, puis
+   envoyez l’archive avec `curl --fail --upload-file "$archive" 'URL_REÇUE'`.
+2. Appelez `deploy_mcp` avec `name="exemple"`, `upload_id_value` et
+   `container_port=8000`. Choisissez `persistent_data=true` pour monter un
+   volume dédié sur `/data`.
+3. Suivez le `job_id` avec `job_status`, puis vérifiez `check_mcp_health`.
+   Utilisez `discover_mcp_tools` et `authorize_mcp_tools` pour autoriser
+   les outils nécessaires dans Maintenance.
 
-   ```bash
-   dossier=$(mktemp -d)
-   (cd maintenance/template && zip "$dossier/exemple.zip" Dockerfile app.py requirements.txt)
-   printf '%s\n' "$dossier/exemple.zip"
-   ```
+Pour le connecter directement à un client MCP, utilisez
+`https://mcp-exemple.example.com/mcp` avec votre domaine et le scope OAuth
+`factory:use`.
 
-2. Dans **Maintenance**, appeler `prepare_mcp_upload` avec
-   `name="exemple"`. Envoyer l’archive via la valeur `url` retournée et
-   garder la valeur `upload_id`. L’URL est à usage unique et expire après
-   15 minutes.
-
-   ```bash
-   curl --fail --show-error --upload-file "$dossier/exemple.zip" 'URL_REÇUE'
-   ```
-
-3. Appeler `deploy_mcp` avec les paramètres ci-dessous. Suivre le `job_id`
-   renvoyé avec `job_status`.
-
-   ```json
-   {
-     "name": "exemple",
-     "upload_id_value": "IDENTIFIANT_REÇU",
-     "container_port": 8000,
-     "persistent_data": true,
-     "gpu": false
-   }
-   ```
-
-4. Attendre la réussite du build et du probe MCP. Vérifier la révision
-   active avec `list_mcps` puis `check_mcp_health`. L’URL publique est
-   `https://mcp-exemple.example.com/mcp` dans cet exemple. Pour connecter
-   l’enfant directement à un client, utiliser son client OAuth
-   `factory-exemple` et le scope `factory:use`. Les identifiants sont
-   disponibles pour l’opérateur dans le répertoire privé
-   `credentials/` de l’état Factory.
-
-Le déploiement avec `persistent_data=true` monte un volume dédié sur
-`/data`. Une mise à jour stateful interrompt le service le temps de changer
-le conteneur qui écrit dans le volume. `rollback_mcp` réactive une
-révision et son routage. Les données restent dans le volume courant.
-Sauvegarder et vérifier la compatibilité des données avant une migration.
-
-### Paramètres et stockage des enfants
-
-L’opérateur place les variables privées dans
+Placez les variables privées d’un enfant dans
 `/var/lib/universal-sandbox-factory/runtime-env/<nom>.env` avec le compte
-`sandbox-deploy` comme propriétaire et des permissions `0600`. La Factory
-les fournit au conteneur à l’exécution. Elle épingle la source archivée
-et conserve la révision précédente pour le retour arrière.
-[Archives des sources et export de révisions](README-FACTORY-SOURCES.md)
+`sandbox-deploy` et les permissions `0600`. Pour programmer sa sauvegarde
+Restic, configurez le dépôt et `MCP_STORAGE_BACKUP_INTERVAL_SECONDS`.
+Consultez l’état avec `python /app/app.py backup-status` dans le conteneur.
 
-| Paramètre du modèle | Effet |
+[Registre et permissions](README-FACTORY-REGISTRY.md) ·
+[Sources et révisions](README-FACTORY-SOURCES.md) ·
+[GPU de la Factory](README-FACTORY-GPU.md)
+
+## Mettre à jour et sauvegarder
+
+Depuis le checkout opérateur, relisez les changements puis lancez
+`mise run reconcile` pour synchroniser les sources dans
+`/opt/universal-sandbox/control`. Dans Maintenance, appelez ensuite
+`rebuild_service` avec `service="gateway"` ou `service="runner"`.
+Suivez la tâche avec `job_status`, puis lancez `mise run verify:e2e`.
+
+| Données à retrouver | Emplacement ou méthode de sauvegarde |
 | --- | --- |
-| `MCP_STORAGE_NAMESPACE` | Nom stable du catalogue. Par défaut, première composante de `PUBLIC_HOST`. |
-| `MCP_STORAGE_B2_BUCKET_NAME`, `MCP_STORAGE_B2_REGION`, `MCP_STORAGE_B2_ENDPOINT`, `MCP_STORAGE_B2_KEY_ID`, `MCP_STORAGE_B2_APPLICATION_KEY` | Fournir les cinq paramètres pour B2. Le modèle utilise le stockage local par défaut. |
-| `MCP_STORAGE_HYBRID=1` | Écrit d’abord sur disque et permet de transférer vers B2 via `storage_offload_file` si le groupe `lifecycle` est activé. |
-| `MCP_STORAGE_FEATURES` | Groupes d’outils, séparés par des virgules. Valeur par défaut `files,transfers,sharing,versioning`. |
-| `MCP_STORAGE_CACHE_BYTES`, `MCP_STORAGE_QUOTA_BYTES`, `MCP_STORAGE_RETENTION_DAYS` | Cache local facultatif, quota des contenus persistants et rétention des versions et de la corbeille. |
-| `MCP_STORAGE_DATABASE_URL` | Catalogue PostgreSQL partagé pour plusieurs instances. Les originaux locaux nécessitent alors aussi un disque partagé. |
+| Workspace Docker | Volume Compose `workspace`. |
+| Système et workspace KVM | Volume `vm-disk`. `create_kvm_snapshot` arrête la VM pendant la copie. |
+| Sauvegardes Cloud | Objets et références dans B2. Le volume `cloud-catalog` conserve le catalogue local et les copies en cours. |
+| Connexions OAuth | Volumes PostgreSQL `auth-db` et `maintenance-db`, avec la configuration privée de l’installation. |
+| Données d’un MCP enfant | Volume `/data` si `persistent_data=true`, ou dépôt Restic si configuré. |
 
-Le modèle stocke son catalogue dans `/data/storage`. Les utilisateurs du
-MCP partagent les mêmes fichiers et les permissions configurées dans
-`TOOL_PERMISSIONS`. Les opérations d’administration et de sauvegarde
-s’exécutent sous une autorisation séparée. Le SDK est épinglé à une
-révision vérifiée dans le [fichier de dépendances du modèle](maintenance/template/requirements.txt).
+`rollback_mcp` réactive une révision du MCP enfant sur le volume courant.
+Vérifiez la compatibilité des données et la restauration avant un retour
+arrière.
 
-Pour programmer les sauvegardes du catalogue, initialiser un dépôt Restic et
-fournir `RESTIC_REPOSITORY` avec son mot de passe, les identifiants du dépôt
-et `MCP_STORAGE_BACKUP_INTERVAL_SECONDS` dans l’environnement privé.
-Utiliser `MCP_STORAGE_BACKUP_KEEP_LAST` pour la rétention,
-`MCP_STORAGE_BACKUP_VERIFY_INTERVAL_SECONDS` pour exercer la restauration,
-et `MCP_STORAGE_BACKUP_PRUNE_INTERVAL_SECONDS` sur un seul planificateur par
-dépôt. L’opérateur consulte le dernier état avec
-`python /app/app.py backup-status` dans le conteneur.
-[Sauvegarde et récupération avec mcp-storage](https://github.com/mathias8dev/mcp-storage#capacity-and-recovery)
+### Dépanner
 
-### Utiliser un MCP déjà déployé depuis Maintenance
-
-`search_mcps` trouve les services enregistrés et `discover_mcp_tools`
-affiche les outils et leurs empreintes. L’opérateur autorise chaque outil
-nécessaire avec `authorize_mcp_tools` pour sa révision et son empreinte, en
-mode `read` ou `action`. La connexion directe de l’enfant reste possible.
-Pour un MCP externe, configurer son alias et ses dépendances dans le registre
-opérateur, puis appeler `register_external_mcp`.
-[Registre et permissions des MCP](README-FACTORY-REGISTRY.md)
-
-## Exploitation et sauvegardes
-
-| Données | Emplacement |
+| Symptôme | Premier contrôle |
 | --- | --- |
-| Workspace, métadonnées de tâches, home du runner et environnement Python en Docker | Volumes Compose `workspace`, `runner-state`, `runner-home` et `runner-python` |
-| Système et workspace du runner KVM | `/vm/system.qcow2` dans le volume Compose `vm-disk` |
-| Authentification et catalogue Cloud | Volumes `auth-db` (Sandbox), `maintenance-db` (Maintenance) et `cloud-catalog` |
-| Données des enfants | Volumes Docker `usm-data-<nom>` si montage persistant demandé |
-| Révisions, archives sources, journaux de tâches et variables privées | État Factory dans `/var/lib/universal-sandbox-factory` par défaut |
-| Configuration d’installation et tunnels | Checkout opérateur, `/opt/universal-sandbox/control` et `/etc/universal-sandbox` |
-| Snapshots KVM | `/var/lib/universal-sandbox-backups` par défaut |
+| Le client MCP refuse la connexion | Comparez le domaine et l’URI de callback, puis lancez `mise run maintenance-check`. |
+| Une tâche longue semble bloquée | Appelez `get_job_status` avec son identifiant pour lire son état et ses journaux. |
+| La vue Cloud est indisponible | Vérifiez les cinq paramètres B2 dans le `.env` du gateway utilisé pour le déploiement, puis consultez ses journaux. |
+| Une copie Cloud échoue | Lisez le champ `error` de `cloud_copy_status`, puis vérifiez la disponibilité du fichier source et l’espace du volume `cloud-catalog`. |
+| Un service ne démarre plus | Appelez `infrastructure_status` puis `infrastructure_logs` dans Maintenance. |
 
-Un redémarrage du runner interrompt les tâches en cours. En Docker, la
-recréation conserve les volumes, tandis que les installations système
-reproductibles se déclarent dans le [Dockerfile du runner](runner/Dockerfile).
-En KVM, la configuration permet d’agrandir la capacité virtuelle et le
-disque persiste pendant les recréations. `create_kvm_snapshot` arrête la VM
-pendant la copie et exige de l’espace sur l’hôte. Tester la restauration
-séparément pour chaque type de données. Le snapshot de VM, l’export d’une
-image enfant et le snapshot Restic d’un catalogue couvrent chacun leur
-propre périmètre.
-
-Pour les opérations Compose, conserver les mêmes fichiers et le même projet
-que lors du setup. Par exemple, pour observer un runner KVM :
-
-```bash
-sudo docker compose -f compose.yml -f compose.kvm.yml ps
-sudo docker compose -f compose.yml -f compose.kvm.yml logs -f --tail=100 runner
-sudo journalctl -u universal-sandbox-factory.service -u universal-sandbox-docker-broker.service --since today
-```
-
-Choisir `compose.gpu.yml` à la place du fichier KVM pour le mode GPU,
-ou seulement `compose.yml` pour le mode Docker standard. Éviter
-`docker compose down -v` sur une installation dont les données sont à garder.
-Avec Maintenance, `infrastructure_status` et `infrastructure_logs`
-permettent de diagnostiquer la stack, même quand son gateway principal est indisponible.
-
-### Mettre à jour une installation existante
-
-Depuis le checkout d’origine, après avoir examiné les changements :
-
-```bash
-mise run reconcile
-mise run maintenance-check
-mise run verify:e2e
-```
-
-Sans mise, lancer `sudo python3 scripts/reconcile-install.py` puis les contrôles
-de l’[installation](#4-vérifier-le-déploiement). La réconciliation conserve
-les ports et les secrets, met à jour les fichiers de contrôle qu’elle gère et
-réconcilie les deux realms OAuth. Pour appliquer un changement dans le runner
-ou le gateway, utiliser `rebuild_service` depuis Maintenance ou reconstruire
-le service concerné avec le Compose de l’installation. Une migration de
-Factory depuis Podman dispose d’une
-[procédure dédiée](README-FACTORY-DOCKER.md).
-
-Le [profil d’activation GPU](deploy/factory-gpu.json) est suivi dans Git.
-Une installation neuve utilise la [politique GPU désactivée](deploy/factory-gpu.example.json)
-jusqu’à son activation explicite. `mise run setup:gpu` vérifie le matériel
-avant d’appliquer le profil d’activation. Une mise à jour ordinaire conserve
-la politique GPU installée.
-
-Le registre local `deploy/factory-registry.json` est ignoré par Git. Pour le
-personnaliser, partir du [modèle de registre](deploy/factory-registry.example.json),
-puis appliquer le fichier relu avec `mise run setup:registry`. Sans registre
-local, une mise à jour conserve le registre installé.
-
-## Développement
+## Développer et tester
 
 ```bash
 python3 -m venv .venv
@@ -436,9 +241,232 @@ SANDBOX_WORKSPACE="$test_data/workspace" SANDBOX_STATE="$test_data/state" \
   python -m pytest -q tests
 ```
 
-Le répertoire temporaire isole le workspace et l’état du runner pendant
-les tests. Installer `tmux` pour exercer également les tests de terminal.
-`mise run verify:docker` exerce le cycle de déploiement et de retour arrière
-de la Factory avec des ressources jetables sur un hôte installé. Le test
-local Python, le contrôle du protocole MCP et une génération réelle par
-un MCP enfant vérifient des comportements distincts.
+Installez `tmux` pour le test de terminal et `restic` pour les tests de
+sauvegarde. `mise run verify:docker` vérifie la Factory avec des ressources
+de test.
+
+## Référence des commandes
+
+Ouvrez la section du MCP que vous utilisez ou celle des tâches `mise`. Les
+tableaux indiquent les arguments et les valeurs par défaut. Dans un appel MCP,
+fournissez les arguments sous forme d’objet JSON. Par exemple, envoyez
+`{"command":"df -h .","cwd":"."}` à `execute_command` pour voir l’espace
+disque du workspace. Le client peut aussi construire cet appel à partir
+d’une demande en langage naturel.
+
+<details>
+<summary>MCP Sandbox — commandes, tâches, terminaux et fichiers</summary>
+
+Les chemins de fichiers des outils locaux sont relatifs à `/workspace`.
+Dans les commandes d’exécution, `wait_seconds` règle l’attente avant la
+première réponse. Suivez le `job_id` si la tâche continue.
+
+| Outil | Arguments | Cas d’usage |
+| --- | --- | --- |
+| `execute_command` | `command`, `cwd="."`, `wait_seconds=5`, `env=null` | Lancez un script Bash, par exemple `df -h .`. |
+| `execute_python` | `code`, `cwd="."`, `wait_seconds=5` | Exécutez un court script Python pour analyser un fichier. |
+| `start_job` | `command`, `cwd="."`, `env=null` | Lancez une compilation ou un rendu en arrière-plan et gardez le `job_id`. |
+| `get_job_status` | `job_id`, `stdout_offset=0`, `stderr_offset=0`, `limit=16384` | Suivez la progression et reprenez chaque journal à son `next_offset`. |
+| `list_jobs` | `limit=30`, `offset=0` | Retrouvez une tâche récente. `limit=0` demande la liste entière. |
+| `cancel_job` | `job_id` | Arrêtez un traitement en cours à partir de son identifiant. |
+| `open_terminal` | `cwd="."` | Ouvrez un terminal persistant pour travailler en plusieurs étapes. |
+| `send_terminal` | `terminal_id`, `text`, `enter=true` | Envoyez une commande ou collez du texte avec `enter=false`. |
+| `terminal_key` | `terminal_id`, `key` | Envoyez une touche tmux, par exemple `C-c` pour interrompre une commande. |
+| `read_terminal` | `terminal_id`, `lines=100`, `offset=0`, `limit=0` | Lisez la sortie d’un terminal. L’offset compte les caractères de la capture. |
+| `list_terminals` | Aucun | Retrouvez les terminaux ouverts auxquels vous reconnecter. |
+| `close_terminal` | `terminal_id` | Fermez un terminal et les processus qui y tournent. |
+| `create_workspace` | `name` | Créez un répertoire pour organiser un projet sous `/workspace`. |
+| `list_files` | `path="."`, `offset=0`, `limit=200` | Parcourez un dossier. Utilisez `next_offset` pour la page suivante. |
+| `file_info` | `path` | Vérifiez le type et la taille d’un fichier avant de l’envoyer. |
+| `system_info` | Aucun | Inspectez l’environnement du runner, ses ressources et son disque. |
+| `read_file` | `path`, `offset=0`, `limit=16384`, `encoding="text"` | Lisez un journal par tranches ou utilisez `base64` pour du binaire. |
+| `write_file` | `path`, `data`, `encoding="text"`, `append=false` | Créez ou remplacez un fichier. Activez `append` pour ajouter à la fin. |
+| `remove_file` | `path`, `recursive=false` | Supprimez un fichier. `recursive=true` supprime aussi le contenu d’un dossier. |
+| `read_image` | `path` | Affichez une image enregistrée dans le workspace. |
+| `open_file_manager` | Aucun | Ouvrez l’explorateur Local et, si configuré, Cloud dans un client compatible MCP Apps. |
+| `download_file` | `url`, `destination`, `cwd="."`, `wait_seconds=5` | Récupérez un fichier HTTP(S) dans le workspace. |
+| `http_request` | `url`, `method="GET"`, `headers=null`, `body=null`, `output_file=null`, `cwd="."`, `wait_seconds=5` | Interrogez une API HTTP(S) autorisée et enregistrez éventuellement sa réponse dans un fichier. |
+| `browser_execute` | `code`, `cwd="."`, `wait_seconds=5` | Exécutez un script Python Playwright, par exemple pour capturer une page de test après installation de Playwright et Chromium. |
+| `publish_artifact` | `path`, `ttl_seconds=900`, `mode="https"`, `expected_sha256=null` | Partagez un résultat par lien signé. Un client compatible peut aussi lire une ressource MCP jusqu’à 8 Mio (`resource`) ou recevoir jusqu’à 2 Mio dans la réponse (`embedded`). |
+| `create_upload_url` | `path`, `ttl_seconds=900` | Obtenez une URL HTTPS PUT et envoyez un fichier avec `curl --fail -T fichier 'URL_REÇUE'`. Le chemin peut être écrasé tant que le lien est valide. |
+
+</details>
+
+<details>
+<summary>MCP Sandbox — outils Cloud disponibles avec B2</summary>
+
+Les chemins `storage_*` désignent le catalogue Cloud. La source de
+`copy_workspace_file_to_cloud` est un chemin du workspace.
+
+| Outil | Arguments | Cas d’usage |
+| --- | --- | --- |
+| `copy_workspace_file_to_cloud` | `path`, `destination=null`, `policy="skip_unchanged"` | Sauvegardez un résultat au même chemin ou choisissez un autre nom et une politique de [versioning](#copier-et-versionner). |
+| `cloud_copy_status` | `path` de la source | Attendez `copied` pour confirmer la sauvegarde et retrouver le chemin Cloud dans `copy.path`. |
+| `storage_list_files` | `directory=""`, `search=null`, `archived=false`, `cursor=null`, `limit=100` | Parcourez un dossier ou recherchez un nom. Continuez avec `next_cursor`. |
+| `storage_file_info` | `path` | Obtenez la taille, l’encodage et le SHA-256 d’une sauvegarde. |
+| `storage_exists` | `path` | Vérifiez si un chemin existe, y compris parmi les fichiers archivés. |
+| `storage_download_file` | `path`, `offset=0`, `length=65536`, `expected_sha256=null` | Téléchargez des blocs en base64. Pour les appels suivants, reprenez `next_offset` et le `file.sha256` initial. |
+| `storage_read_text` | `path` | Lisez un document UTF-8 d’au plus 256 Kio. |
+| `storage_list_trash` | `cursor=null`, `limit=50` | Consultez les fichiers en corbeille du catalogue. |
+| `storage_list_versions` | `path`, `cursor=null`, `limit=50` | Retrouvez les révisions d’un fichier sauvegardé avec historique. |
+
+</details>
+
+<details>
+<summary>MCP Maintenance — infrastructure, déploiements et registre</summary>
+
+Les opérations longues renvoient un `job_id`. Consultez leur résultat avec
+`job_status`. Pour les journaux et les redémarrages de la stack principale,
+les services gérés sont `runner`, `gateway`, `db`, `keycloak`,
+`auth-proxy` et `tunnel` s’il est installé.
+
+| Outil | Arguments | Cas d’usage |
+| --- | --- | --- |
+| `infrastructure_status` | Aucun | Identifiez le mode du runner, les services indisponibles et les snapshots KVM présents. |
+| `infrastructure_logs` | `service`, `lines=100` | Lisez les derniers journaux du gateway ou d’un autre service géré. |
+| `restart_service` | `service` | Redémarrez un service existant. Le redémarrage du runner peut interrompre les tâches. |
+| `repair_infrastructure` | Aucun | Remettez en service un runner ou un gateway manquant ou défaillant. |
+| `rebuild_service` | `service` (`"gateway"` ou `"runner"`) | Appliquez des sources relues et synchronisées. Maintenance contrôle le démarrage et revient à l’ancienne image en cas d’échec. |
+| `create_kvm_snapshot` | `name` | Sauvegardez le disque de la VM avant une intervention. La copie nécessite un arrêt de la VM. |
+| `restore_kvm_snapshot` | `name` | Restaurez le disque du snapshot choisi. Maintenance arrête la VM et sauvegarde le disque courant avant le remplacement. |
+| `resize_kvm` | `cpus`, `ram_mb`, `disk_gb` | Changez le nombre de CPU ou la RAM, ou augmentez le disque. La VM redémarre. `cpus` et `ram_mb` acceptent aussi `"auto"`. |
+| `prepare_mcp_upload` | `name` | Obtenez une URL PUT à usage unique et un `upload_id` pour envoyer des sources ou un bundle. |
+| `deploy_mcp` | `name`, `upload_id_value`, `container_port=8000`, `persistent_data=false`, `gpu=false` | Construisez et publiez l’enfant après son contrôle MCP. Activez `persistent_data` pour monter `/data`. |
+| `job_status` | `job_id`, `offset=0`, `limit=65536` | Lisez les logs de build, de réparation ou de sauvegarde. Continuez avec `next_offset`. |
+| `list_mcps` | Aucun | Retrouvez les MCP enfants déployés et leurs URL. |
+| `mcp_logs` | `name`, `lines=100` | Diagnostiquez le conteneur actif d’un MCP enfant. |
+| `list_mcp_versions` | `name` | Retrouvez les révisions conservées pour un export ou une reconstruction. |
+| `stop_mcp` | `name` | Arrêtez l’enfant et retirez sa route publique. |
+| `start_mcp` | `name` | Redémarrez et republiez un enfant déjà déployé. |
+| `rollback_mcp` | `name` | Réactivez la révision précédente de l’enfant sur son volume de données courant. |
+| `export_mcp_source` | `name`, `revision=null`, `ttl_seconds=86400` | Avec l’accord explicite du propriétaire, exportez le ZIP de la révision active ou choisie. |
+| `export_mcp_bundle` | `name`, `revision=null`, `include_image=false`, `ttl_seconds=86400` | Avec l’accord du propriétaire, préparez un bundle portable avec sources et, sur demande, l’image OCI disponible. |
+| `import_mcp_bundle` | `name`, `upload_id_value` | Déployez un bundle téléversé sous ce nom. La Factory reconstruit les sources autorisées sur l’hôte. |
+| `rebuild_mcp_source` | `name`, `revision` | Créez une nouvelle révision à partir de sources déjà archivées. |
+| `search_mcps` | `query=""` | Cherchez un service ou un outil connu dans le registre. |
+| `discover_mcp_tools` | `name` | Obtenez les schémas, les empreintes des outils et les modes actuellement approuvés. |
+| `describe_mcp_tool` | `name`, `tool_name` | Vérifiez les arguments et l’autorisation d’un outil précis. |
+| `check_mcp_health` | `name` | Vérifiez la connexion MCP et la réponse de `tools/list` d’un service. |
+| `refresh_mcp_registry` | `name=null` | Actualisez les métadonnées d’un service ou de tout le registre. |
+| `list_mcp_dependencies` | `name` | Consultez les dépendances déclarées par l’opérateur pour ce service. |
+| `register_external_mcp` | `name` | Activez un alias externe préconfiguré et approuvé par le propriétaire. |
+| `unregister_external_mcp` | `name` | Retirez un alias externe du registre et révoquez ses autorisations d’invocation. |
+| `authorize_mcp_tools` | `name`, `revision`, `approvals` | Après accord du propriétaire, autorisez chaque outil par `tool_name`, `fingerprint` et `mode` (`read` ou `action`). |
+| `revoke_mcp_tools` | `name`, `tool_names` | Retirez les droits délégués sur les outils nommés. |
+| `invoke_mcp_read_tool` | `name`, `tool_name`, `arguments`, `timeout_seconds=null` | Appelez un outil approuvé en lecture avec les arguments de son schéma. |
+| `invoke_mcp_tool` | `name`, `tool_name`, `arguments`, `timeout_seconds=null` | Exécutez une action explicitement approuvée. Vérifiez l’état de l’enfant si le résultat est incertain. |
+
+Pour appeler un outil enfant depuis Maintenance, suivez cet ordre
+`search_mcps` → `discover_mcp_tools` → `authorize_mcp_tools` après validation
+du propriétaire → `invoke_mcp_read_tool` ou `invoke_mcp_tool`.
+
+</details>
+
+<details>
+<summary>Modèle Python enfant — outils de stockage et commandes Restic</summary>
+
+Par défaut, le modèle active `files,transfers,sharing,versioning`. Réglez
+`MCP_STORAGE_FEATURES` pour choisir les groupes. Les outils de partage,
+d’upload signé et de placement Cloud requièrent un stockage S3 configuré.
+Pour un enfant personnalisé, consultez son inventaire avec
+`discover_mcp_tools`.
+
+| Outil | Arguments | Cas d’usage |
+| --- | --- | --- |
+| `ping` | `message="hello"` | Vérifiez que le modèle enfant répond. |
+| `storage_list_files`, `storage_file_info`, `storage_download_file`, `storage_read_text`, `storage_exists`, `storage_list_trash`, `storage_list_versions` | Mêmes arguments que dans la section Cloud du Sandbox | Parcourez les fichiers, versions et éléments en corbeille du catalogue de cet enfant. |
+| `storage_write_text` | `path`, `text`, `expected_sha256=null` | Créez un texte UTF-8 ou mettez à jour une révision identifiée par son SHA-256. |
+| `storage_save_file` | `path`, `data_base64`, `compression="auto"` | Créez un petit fichier binaire à un chemin libre. |
+| `storage_update_file` | `path`, `data_base64`, `expected_sha256`, `compression="auto"` | Remplacez le contenu et gardez la révision précédente. |
+| `storage_append_file` | `path`, `data_base64`, `expected_sha256` | Ajoutez des octets à une révision précise, par exemple à un journal. |
+| `storage_copy_file` | `path`, `destination` | Donnez un second nom à un fichier. Les octets sont partagés par déduplication. |
+| `storage_rename_file` | `path`, `destination` | Renommez un fichier et déplacez son historique avec lui. |
+| `storage_archive_file` | `path` | Masquez un fichier de la liste courante en le gardant dans les archives. |
+| `storage_restore_file` | `path` | Réaffichez un fichier archivé dans la liste courante. |
+| `storage_delete_file` | `path`, `expected_sha256` | Supprimez définitivement un chemin et son historique. Utilisez `storage_trash_file` pour une suppression récupérable. |
+| `storage_set_metadata` | `path`, `metadata`, `expected_sha256` | Remplacez les attributs textuels de la révision indiquée. |
+| `storage_batch_operations` | `changes` | Appliquez jusqu’à 100 changements en une transaction. Chaque entrée porte `path`, `expected_sha256` et `operation` (`rename`, `copy`, `trash`, `archive` ou `restore`). Ajoutez `destination` pour `rename` ou `copy`. |
+| `storage_trash_file` | `path`, `expected_sha256` | Libérez le chemin tout en gardant un `trash_id` et l’historique récupérable. |
+| `storage_restore_trash` | `trash_id`, `destination=null` | Restaurez un fichier de la corbeille à un chemin libre. |
+| `storage_restore_version` | `path`, `version_id`, `expected_sha256` actuel | Réactivez une ancienne révision et gardez la révision déplacée dans l’historique. |
+| `storage_prepare_upload` | `path`, `size`, `sha256`, `direct=false`, `compression="none"` | Réservez un upload découpé et récupérez l’identifiant et la taille des parties. |
+| `storage_upload_part` | `upload_id`, `position`, `data_base64` | Envoyez une partie. La première position vaut zéro. |
+| `storage_sign_upload_part` | `upload_id`, `position` | Pour un upload préparé avec `direct=true`, obtenez une URL PUT et respectez le `Content-Length` indiqué. |
+| `storage_transfer_status` | `upload_id`, `position=0`, `limit=20` | Retrouvez les parties reçues avant de reprendre un envoi interrompu. |
+| `storage_complete_upload` | `upload_id` | Vérifiez la taille et le SHA-256 puis publiez le fichier assemblé. |
+| `storage_abort_upload` | `upload_id` | Annulez un envoi inachevé et libérez sa réservation. |
+| `storage_share_file` | `path`, `seconds=300` | Créez un lien temporaire vers une copie des octets d’origine. |
+| `storage_export_file` | `path`, `expected_sha256`, `seconds=300` | Exportez une révision précise avec ses métadonnées et un lien révocable. |
+| `storage_revoke_share` | `share_id` | Révoquez un lien de partage avant son expiration. |
+
+Pour créer un fichier de plus de 256 Kio, appelez `storage_prepare_upload`
+avec un chemin libre et récupérez `id` et `part_size`. Envoyez les parties
+numérotées à partir de zéro par `storage_upload_part` ou, en mode `direct`, par
+les URL PUT de `storage_sign_upload_part`. Terminez avec
+`storage_complete_upload`. Pour modifier un fichier existant, commencez par
+`storage_file_info` et reprenez son SHA-256 dans `expected_sha256`.
+
+| Groupe facultatif | Outil et arguments | Cas d’usage |
+| --- | --- | --- |
+| `directories` | `storage_create_directory(path)` | Créez un dossier qui reste visible même vide. |
+| `directories` | `storage_move_directory(path, destination)` | Déplacez un dossier avec son historique. |
+| `directories` | `storage_copy_directory(path, destination)` | Copiez les fichiers courants d’un dossier à un autre chemin. |
+| `directories` | `storage_delete_directory(path, expected_files=0)` | Supprimez le dossier et mettez ses fichiers à la corbeille si leur nombre correspond. |
+| `directories` | `storage_tree(directory="", cursor=null, limit=100)` | Parcourez les chemins récursivement. |
+| `directories` | `storage_directory_size(directory="")` | Mesurez les tailles logiques et les octets distincts retenus. |
+| `lifecycle` | `storage_offload_file(path)` | Publiez une copie Cloud vérifiée et libérez le contenu local. |
+| `lifecycle` | `storage_hydrate_file(path)` | Conservez une copie locale d’un fichier Cloud pour les accès répétés. |
+| `lifecycle` | `storage_evict_file(path)` | Libérez la copie locale quand la copie Cloud est vérifiée. |
+
+Dans le conteneur enfant, l’opérateur utilise ces commandes avec un dépôt
+Restic et une planification configurés. Le modèle démarre son worker si
+`MCP_STORAGE_BACKUP_INTERVAL_SECONDS` est renseigné.
+
+| Commande | Cas d’usage |
+| --- | --- |
+| `python /app/app.py backup` | Lancez un passage de sauvegarde si l’échéance est atteinte. |
+| `python /app/app.py backup-status` | Consultez le dernier résultat et l’état d’une reprise. |
+| `python /app/app.py backup-worker` | Faites tourner la boucle de sauvegarde dans un processus opérateur. |
+
+</details>
+
+<details>
+<summary>Tâches mise — installation, exploitation et vérification</summary>
+
+Depuis le checkout opérateur, exécutez `mise run <tâche>`. Le fichier
+[mise.toml](mise.toml) donne la commande équivalente et les options Compose
+utilisées.
+
+| Tâche | Cas d’usage |
+| --- | --- |
+| `setup` | Installez Sandbox, les services OAuth et Maintenance. |
+| `setup:tunnel` | Configurez ou vérifiez les tunnels nommés d’une installation. |
+| `build` | Construisez les images du profil Docker standard. |
+| `up` | Démarrez le profil Docker standard avec reconstruction si nécessaire. |
+| `tunnel` | Démarrez le profil standard avec le conteneur tunnel. |
+| `gpu` | Démarrez le runner Docker NVIDIA avec le profil tunnel. |
+| `status` | Affichez l’état des services Compose. |
+| `logs` | Suivez les journaux Compose, à partir des 100 dernières lignes. |
+| `down` | Arrêtez la stack Compose standard. |
+| `kvm` | Démarrez la stack avec le runner dans une VM. |
+| `kvm-tunnel` | Démarrez la VM et le profil tunnel. |
+| `kvm-logs` | Suivez les journaux du runner KVM. |
+| `kvm-console` | Ouvrez la console série du runner KVM. |
+| `kvm-down` | Arrêtez la stack avec son runner KVM. |
+| `maintenance-check` | Vérifiez Maintenance, ses dépendances et l’accès HTTPS public. |
+| `maintenance-logs` | Suivez les journaux systemd de la Factory et du superviseur admin. |
+| `reconcile` | Synchronisez les sources examinées et réconciliez la configuration installée. |
+| `reconcile:oauth` | Réconciliez les deux realms Keycloak en conservant les identifiants. |
+| `verify:e2e` | Vérifiez les connexions OAuth et le protocole MCP des deux services en place. |
+| `setup:gpu` | Vérifiez NVIDIA CDI et appliquez la politique GPU de la Factory. |
+| `verify:gpu` | Contrôlez l’accès au GPU et à CUDA depuis un conteneur de test. |
+| `setup:registry` | Installez la configuration opérateur relue du registre. |
+| `verify:registry` | Vérifiez le registre et ses autorisations avec un MCP de test isolé. |
+| `verify:network` | Vérifiez le réseau de la Factory et la sortie HTTPS depuis un conteneur de test. |
+| `verify:factory-storage` | Exercez la persistance et le retour arrière du backend Podman avec des volumes jetables. |
+| `setup:docker` | Migrez la Factory du backend Podman vers Docker. [Procédure de migration](README-FACTORY-DOCKER.md) |
+| `verify:docker` | Vérifiez le cycle de déploiement Docker avec un enfant jetable. |
+| `verify:docker:preflight` | Vérifiez le broker Docker et la configuration CUDA avant la migration. |
+| `test` | Lancez les tests Python dans l’environnement de développement. |
+
+</details>

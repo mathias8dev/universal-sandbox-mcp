@@ -3,4 +3,4 @@ PyYAML>=6,<7
 jsonschema>=4.20,<5
 
 -r gateway/requirements.txt
-mcp-storage[direct,postgres]
+mcp-storage[postgres]

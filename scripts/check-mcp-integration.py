@@ -29,7 +29,10 @@ WRITE = {
     'sandbox': set('execute_command execute_python start_job cancel_job open_terminal send_terminal terminal_key close_terminal create_workspace write_file remove_file download_file http_request browser_execute publish_artifact create_upload_url'.split()),
     'maintenance': set('restart_service repair_infrastructure rebuild_service create_kvm_snapshot restore_kvm_snapshot resize_kvm prepare_mcp_upload deploy_mcp rollback_mcp stop_mcp start_mcp register_external_mcp unregister_external_mcp authorize_mcp_tools revoke_mcp_tools invoke_mcp_tool export_mcp_source export_mcp_bundle import_mcp_bundle rebuild_mcp_source'.split()),
 }
-SANDBOX_CLOUD_READ = {'storage_list_files', 'storage_file_info', 'storage_download_file', 'cloud_copy_status'}
+SANDBOX_CLOUD_READ = {
+    'storage_list_files', 'storage_file_info', 'storage_download_file', 'storage_read_text',
+    'storage_exists', 'storage_list_trash', 'storage_list_versions', 'cloud_copy_status',
+}
 SANDBOX_CLOUD_WRITE = {'copy_workspace_file_to_cloud'}
 VERSION = '2025-06-18'
 INIT = {'jsonrpc':'2.0','id':1,'method':'initialize','params':{'protocolVersion':VERSION,'capabilities':{},'clientInfo':{'name':'usm-integration-test','version':'1.0'}}}

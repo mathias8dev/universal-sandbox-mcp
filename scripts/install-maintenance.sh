@@ -46,7 +46,7 @@ registry="$ROOT/deploy/factory-registry.json"
 [[ ! -L $registry ]] || { echo "Operator profile must be a regular file: $registry" >&2; exit 1; }
 [[ -f $registry ]] || registry="$DEST/deploy/factory-registry.example.json"
 install -m 0644 "$registry" "$DEST/deploy/factory-registry.json"
-for file in compose.yml compose.gpu.yml compose.kvm.yml compose.kvm.ssh.yml compose.maintenance-auth.yml .dockerignore requirements-test.txt mise.toml README.md README-v2.md README-FACTORY-GPU.md README-FACTORY-REGISTRY.md README-FACTORY-NETWORK.md README-FACTORY-RESILIENCE.md README-FACTORY-CGROUPS.md README-FACTORY-RESOURCES.md README-FACTORY-SOURCES.md README-FACTORY-DOCKER.md; do install -m 0644 "$ROOT/$file" "$DEST/$file"; done
+for file in compose.yml compose.gpu.yml compose.kvm.yml compose.kvm.ssh.yml compose.maintenance-auth.yml .dockerignore requirements-test.txt mise.toml README.md README-FACTORY-GPU.md README-FACTORY-REGISTRY.md README-FACTORY-NETWORK.md README-FACTORY-RESILIENCE.md README-FACTORY-CGROUPS.md README-FACTORY-RESOURCES.md README-FACTORY-SOURCES.md README-FACTORY-DOCKER.md; do install -m 0644 "$ROOT/$file" "$DEST/$file"; done
 install -m 0600 "$ROOT/.env" "$DEST/.env"
 chown -R root:root "$DEST"; chmod -R go-w "$DEST"; chmod 0600 "$DEST/.env"
 # Ensure generated realm can be read by container's unprivileged user.

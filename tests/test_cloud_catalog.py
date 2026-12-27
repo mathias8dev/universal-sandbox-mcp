@@ -1,68 +1,83 @@
-import hashlib
 import json
-import lzma
+from contextlib import closing
 
-import opendal
 import pytest
-import zstandard
-from mcp_storage import S3, Compression, Storage
+import cloud_catalog
+from mcp.server.fastmcp import FastMCP
+from mcp_storage import S3, IntegrityError, Storage
 
-from gateway import cloud_catalog
+from gateway import cloud_files
 
 
-def test_published_catalog_restores_remote_files_without_local_database(tmp_path, monkeypatch):
-    remote = tmp_path / "bucket"
-    operator = opendal.Operator
-
-    def fake_s3(scheme, **options):
-        if scheme == "s3":
-            return operator("fs", root=str(remote / options["root"]))
-        return operator(scheme, **options)
-
-    monkeypatch.setattr(opendal, "Operator", fake_s3)
+@pytest.fixture
+def cloud_archive(local_s3, monkeypatch):
+    remote, fake_s3 = local_s3
     monkeypatch.setattr(cloud_catalog, "Operator", fake_s3)
     provider = S3("archive", "us-east-1", "https://s3.example.test", "test", "test", prefix="root")
-    local = tmp_path / "catalog"
-    payloads = {
-        "audio/voix.wav": b"voice",
-        "studio/Cléopâtre.txt": b"text\n" * 10_000,
-        "studio/notes.txt": b"notes\n" * 10_000,
-    }
-    storage = Storage(local, namespace="sandbox", s3=provider)
-    storage.save("audio/voix.wav", payloads["audio/voix.wav"], compression=Compression.NONE)
-    storage.save("studio/Cléopâtre.txt", payloads["studio/Cléopâtre.txt"], compression=Compression.ARCHIVE)
-    storage.save("studio/notes.txt", payloads["studio/notes.txt"], compression=Compression.FAST)
-    other_storage = Storage(local, namespace="another", s3=provider)
-    other_storage.save("private.txt", b"different namespace")
-    assert cloud_catalog.CloudCatalog(local, provider, "sandbox").publish() == 3
-    storage.close()
-    other_storage.close()
-    (local / "catalog.sqlite3").unlink()
+    monkeypatch.setattr(S3, "from_env", lambda *_: provider)
+    root = remote / "root" / cloud_files.NAMESPACE
+    return provider, root
 
-    snapshot = remote / "root/sandbox" / cloud_catalog.RECOVERY_KEY
-    original = snapshot.read_bytes()
-    fresh_storage = Storage(local, namespace="sandbox", s3=provider)
-    try:
-        with pytest.raises(ValueError, match="missing files"):
-            cloud_catalog.CloudCatalog(local, provider, "sandbox").publish()
-        assert snapshot.read_bytes() == original
-    finally:
-        fresh_storage.close()
 
-    manifest = json.loads(original)
-    assert manifest["version"] == 1
-    assert [entry["path"] for entry in manifest["files"]] == list(payloads)
-    assert {entry["codec"] for entry in manifest["files"]} == {"raw", "zstd", "xz"}
-    for entry in manifest["files"]:
-        with (remote / entry["object_key"]).open("rb") as payload:
-            if entry["codec"] == "zstd":
-                with zstandard.ZstdDecompressor().stream_reader(payload) as decoded:
-                    data = decoded.read()
-            elif entry["codec"] == "xz":
-                data = lzma.decompress(payload.read())
-            else:
-                assert entry["codec"] == "raw"
-                data = payload.read()
-        assert data == payloads[entry["path"]]
-        assert len(data) == entry["size"]
-        assert hashlib.sha256(data).hexdigest() == entry["sha256"]
+def legacy_manifest(root, entries):
+    path = root / cloud_catalog.RECOVERY_KEY
+    path.parent.mkdir(parents=True, exist_ok=True)
+    data = {"version": 1, "files": [{"path": entry.path, "sha256": entry.sha256} for entry in entries]}
+    path.write_text(json.dumps(data))
+    return path
+
+
+def test_upgrades_the_legacy_catalog_and_cold_recovers_with_versions(cloud_archive, tmp_path):
+    provider, remote = cloud_archive
+    root = tmp_path / "original-catalog"
+    namespace = cloud_files.NAMESPACE
+    with closing(Storage(root, namespace=namespace, s3=provider)) as before:
+        first = before.save("productions/file", b"before")
+        manifest = legacy_manifest(remote, [first])
+        legacy = manifest.read_bytes()
+
+    cloud = cloud_files.register_cloud_files(FastMCP("migration"), root, {})
+    assert cloud is not None
+    assert (remote / cloud_catalog.SDK_CHECKPOINT).is_file()
+    assert cloud.reader.read(first.path) == b"before"
+    second = cloud.writer.save(first.path, b"after", replace_sha256=first.sha256)
+    cloud.close()
+    assert manifest.read_bytes() == legacy
+
+    cold = cloud_files.register_cloud_files(FastMCP("recovery"), tmp_path / "new-volume", {})
+    assert cold is not None
+    assert cold.reader.read(first.path) == b"after"
+    (prior,) = cold.reader.versions.list_versions(first.path).entries
+    assert prior.file.sha256 == first.sha256
+    cold.writer.versions.restore_version(first.path, prior.id, second.sha256)
+    assert cold.reader.read(first.path) == b"before"
+    cold.close()
+
+
+def test_refuses_to_replace_legacy_recovery_with_a_partial_catalog(cloud_archive, tmp_path):
+    provider, remote = cloud_archive
+    namespace = cloud_files.NAMESPACE
+    with closing(Storage(tmp_path / "original", namespace=namespace, s3=provider)) as before:
+        existing = before.save("retained", b"present")
+        missing = before.save("another", b"absent from partial volume")
+    manifest = legacy_manifest(remote, [existing, missing])
+    original = manifest.read_bytes()
+    partial_root = tmp_path / "partial"
+    with closing(Storage(partial_root, namespace=namespace, s3=provider)) as partial:
+        partial.save(existing.path, b"present")
+    with pytest.raises(IntegrityError, match="missing files"):
+        cloud_catalog.check_legacy_catalog(partial_root, provider, namespace)
+    assert cloud_files.register_cloud_files(FastMCP("incomplete"), partial_root, {}) is None
+    assert manifest.read_bytes() == original
+    assert not (remote / cloud_catalog.SDK_CHECKPOINT).exists()
+
+
+def test_empty_legacy_placeholder_allows_startup(cloud_archive, tmp_path):
+    _, remote = cloud_archive
+    manifest = legacy_manifest(remote, [])
+    cloud = cloud_files.register_cloud_files(FastMCP("empty"), tmp_path / "empty", {})
+    assert cloud is not None
+    assert not manifest.exists()
+    assert (remote / cloud_catalog.SDK_CHECKPOINT).is_file()
+    assert cloud.reader.list_files().files == []
+    cloud.close()

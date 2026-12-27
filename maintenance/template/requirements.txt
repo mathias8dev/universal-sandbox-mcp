@@ -1,1 +1,1 @@
-mcp-storage[mcp,postgres,direct] @ https://github.com/mathias8dev/mcp-storage/archive/3b541b70c60cdc66954baea08f1499b928aada59.zip#sha256=6d82b3137775b2ee7caab3730dd12543a7900ea7c2d0e61c03d276696319a11b
+mcp-storage[mcp,postgres] @ https://github.com/mathias8dev/mcp-storage/releases/download/v0.5.0/mcp_storage-0.5.0-py3-none-any.whl#sha256=77de0761cdc13abd45a07820f8974596150573e6f3f64842fbd55ffa6d895308

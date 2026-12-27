@@ -10,7 +10,7 @@ from fastapi.responses import JSONResponse, StreamingResponse
 from mcp.server.fastmcp import FastMCP, Image
 from mcp.server.transport_security import TransportSecuritySettings
 from mcp.server.fastmcp.exceptions import ToolError
-from mcp_storage import StorageError
+from mcp_storage import StorageError, UploadPolicy
 from mcp_storage.file_manager import CatalogSource, FileCopy, FileSource, register_file_manager
 from mcp.types import ToolAnnotations, CallToolResult, TextContent, ResourceLink, EmbeddedResource, BlobResourceContents
 from cloud_copy import CloudCopies, RunnerFiles, SourceUnavailable
@@ -279,20 +279,28 @@ async def create_upload_url(path:str,ttl_seconds:int=900)->dict:
     return {'url':BASE+'/uploads/'+issue_capability(KEY,'upload',path,ttl_seconds),'method':'PUT','expires_in':ttl_seconds}
 
 CLOUD_ROOT = Path('/data/storage')
+catalog_subdir = os.environ.get('UNIVERSAL_SANDBOX_CATALOG_SUBDIR', '')
+if catalog_subdir:
+    if not re.fullmatch(r'[A-Za-z0-9][A-Za-z0-9._-]{0,62}', catalog_subdir):
+        raise ValueError('UNIVERSAL_SANDBOX_CATALOG_SUBDIR must be a single directory name')
+    CLOUD_ROOT = CLOUD_ROOT / catalog_subdir
+    if CLOUD_ROOT.is_symlink():
+        raise ValueError('The Cloud catalog directory must not be a symlink')
 CLOUD_STORAGE = register_cloud_files(mcp, CLOUD_ROOT, META)
 CLOUD_COPIES = CloudCopies(
     CLOUD_STORAGE.root, CLOUD_STORAGE.writer,
     RunnerFiles(RUNNER, RUNNER_HEADERS, timeout_for('GATEWAY_TRANSFER_TIMEOUT')),
-    publish_catalog=CLOUD_STORAGE.catalog.publish if CLOUD_STORAGE.catalog is not None else None,
 ) if CLOUD_STORAGE is not None else None
 
 
-async def copy_workspace_file_to_cloud(path: str) -> CallToolResult:
-    """Queue an explicit copy of one /workspace file into Cloud at the same relative path."""
+async def copy_workspace_file_to_cloud(
+    path: str, destination: str | None = None, policy: UploadPolicy = UploadPolicy.SKIP_UNCHANGED,
+) -> CallToolResult:
+    """Queue one workspace file. Use another destination for an independent copy. Use versioned to retain history, or latest_only to purge it after verification."""
     if CLOUD_COPIES is None:
         raise ToolError('Cloud storage is unavailable')
     try:
-        result = await asyncio.to_thread(CLOUD_COPIES.submit, path)
+        result = await asyncio.to_thread(CLOUD_COPIES.submit, path, destination, policy)
     except (SourceUnavailable, StorageError) as exc:
         raise ToolError(str(exc)) from None
     except Exception:
@@ -314,7 +322,10 @@ async def cloud_copy_status(path: str) -> CallToolResult:
 
 
 if CLOUD_COPIES is not None:
-    mcp.add_tool(copy_workspace_file_to_cloud, meta=META, annotations=NET)
+    mcp.add_tool(
+        copy_workspace_file_to_cloud, meta=META,
+        annotations=ToolAnnotations(readOnlyHint=False, destructiveHint=True, openWorldHint=True),
+    )
     mcp.add_tool(cloud_copy_status, meta=META, annotations=READ)
 
 register_file_manager(

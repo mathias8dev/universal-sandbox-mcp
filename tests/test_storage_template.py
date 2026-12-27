@@ -120,7 +120,7 @@ def test_operator_actions_are_private(tmp_path, monkeypatch, features):
         create_app(tmp_path)
 
 
-def test_cloud_tool_discovery_without_provider_calls(tmp_path, monkeypatch):
+def test_cloud_tool_discovery_with_isolated_provider(tmp_path, monkeypatch, local_s3):
     settings = {
         "BUCKET_NAME": "test-bucket",
         "REGION": "test-region",
