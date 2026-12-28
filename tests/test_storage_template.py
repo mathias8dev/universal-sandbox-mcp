@@ -44,6 +44,10 @@ def test_storage_survives_restart_and_stays_with_its_host(tmp_path, monkeypatch)
                     "storage_stats",
                     "storage_import_url",
                     "storage_sign_upload_part",
+                    "storage_list_jobs",
+                    "storage_run_pending_jobs",
+                    "storage_watch_status",
+                    "storage_verify_backup",
                 }
                 & tools.keys()
             )
@@ -142,6 +146,7 @@ def test_cloud_tool_discovery_with_isolated_provider(tmp_path, monkeypatch, loca
                 "storage_sign_upload_part",
                 "storage_revoke_share",
                 "storage_offload_file",
+                "storage_evict_files",
             } <= tools
             assert (
                 not {"storage_cleanup", "storage_compress_file", "storage_backup"}

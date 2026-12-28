@@ -98,7 +98,7 @@ Pour contrôler l’installation et la connexion OAuth de bout en bout, lancez
 
 Dans `open_file_manager`, **Local** affiche le contenu réel de `/workspace`.
 **Cloud** affiche les fichiers sauvegardés dans Backblaze B2 par
-[mcp-storage v0.6.0](https://github.com/mathias8dev/mcp-storage/releases/tag/v0.6.0).
+[mcp-storage v0.7.0](https://github.com/mathias8dev/mcp-storage/releases/tag/v0.7.0).
 
 ### Activer Cloud
 
@@ -382,8 +382,10 @@ du propriétaire → `invoke_mcp_read_tool` ou `invoke_mcp_tool`.
 Par défaut, le modèle active `files,transfers,sharing,versioning`. Réglez
 `MCP_STORAGE_FEATURES` pour choisir les groupes. Les outils de partage,
 d’upload signé et de placement Cloud requièrent un stockage S3 configuré.
-Pour un enfant personnalisé, consultez son inventaire avec
-`discover_mcp_tools`.
+Le pilotage des jobs et des dossiers surveillés, la vérification des snapshots
+et les outils d’administration nécessitent une inscription MCP opérateur
+distincte avec les permissions du SDK correspondantes. Pour un enfant
+personnalisé, consultez son inventaire avec `discover_mcp_tools`.
 
 | Outil | Arguments | Cas d’usage |
 | --- | --- | --- |
