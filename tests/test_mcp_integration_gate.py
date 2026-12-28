@@ -47,25 +47,34 @@ def test_optional_cloud_file_inventory():
          'annotations': {'readOnlyHint': name in m.SANDBOX_CLOUD_READ}}
         for name in sorted(m.SANDBOX_CLOUD_READ | m.SANDBOX_CLOUD_WRITE)
     ]
-    m.assert_inventory(tools('sandbox') + cloud, 'sandbox')
+    assert m.assert_inventory(tools('sandbox') + cloud, 'sandbox', require_cloud=True)
+    with pytest.raises(m.CheckError, match='Cloud tool inventory is missing'):
+        m.assert_inventory(tools('sandbox'), 'sandbox', require_cloud=True)
     with pytest.raises(m.CheckError, match='Incomplete cloud'):
         m.assert_inventory(tools('sandbox') + cloud[:1], 'sandbox')
 
 
-def test_sandbox_read_gate_with_packaged_explorer():
+@pytest.mark.parametrize('cloud', [False, True])
+def test_sandbox_read_gate_with_packaged_explorer(cloud):
+    calls=[]
     class Session:
         def call(self, name, args):
+            calls.append(name)
             return {
                 'list_files': {'entries': [], 'total': 0},
                 'open_file_manager': {'sources': [{
                     'id': 'local', 'kind': 'files', 'available': True, 'list_tool': 'list_files',
                     'read_tool': 'read_file', 'download_tool': 'publish_artifact',
-                }]},
+                }, {'id': 'cloud', 'available': cloud}]},
+                'storage_stats': {'files': 0, 'logical_bytes': 0, 'encoded_cloud_bytes': 0},
+                'storage_health': {'catalog': True, 'cloud': True, 'provider': True},
                 'system_info': {'job_id': 'test', 'state': 'succeeded', 'exit_code': 0,
                                 'stdout': {'data': 'System info'}},
             }[name]
 
-    m.check_read(Session(), 'sandbox')
+    m.check_read(Session(), 'sandbox', cloud=cloud)
+    assert ('storage_stats' in calls) is cloud
+    assert ('storage_health' in calls) is cloud
 
 
 def test_protocol_real_gate_pagination_and_call(monkeypatch):

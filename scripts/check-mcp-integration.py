@@ -30,10 +30,27 @@ WRITE = {
     'maintenance': set('restart_service repair_infrastructure rebuild_service create_kvm_snapshot restore_kvm_snapshot resize_kvm prepare_mcp_upload deploy_mcp rollback_mcp stop_mcp start_mcp register_external_mcp unregister_external_mcp authorize_mcp_tools revoke_mcp_tools invoke_mcp_tool export_mcp_source export_mcp_bundle import_mcp_bundle rebuild_mcp_source'.split()),
 }
 SANDBOX_CLOUD_READ = {
-    'storage_list_files', 'storage_file_info', 'storage_download_file', 'storage_read_text',
-    'storage_exists', 'storage_list_trash', 'storage_list_versions', 'cloud_copy_status',
+    'cloud_copy_status', 'storage_analyze_usage', 'storage_backup_status', 'storage_directory_size',
+    'storage_download_file', 'storage_exists', 'storage_file_info', 'storage_find_duplicates',
+    'storage_get_quota', 'storage_health', 'storage_job_status', 'storage_list_files',
+    'storage_list_jobs', 'storage_list_trash', 'storage_list_versions', 'storage_read_text',
+    'storage_stats', 'storage_transfer_diagnostics', 'storage_transfer_status', 'storage_tree',
+    'storage_verify_integrity', 'storage_watch_status',
 }
-SANDBOX_CLOUD_WRITE = {'copy_workspace_file_to_cloud'}
+SANDBOX_CLOUD_WRITE = {
+    'copy_workspace_file_to_cloud', 'storage_abort_upload', 'storage_append_file',
+    'storage_archive_file', 'storage_audit_recovery', 'storage_batch_operations', 'storage_cancel_job',
+    'storage_cleanup', 'storage_clear_cache', 'storage_collect_garbage', 'storage_complete_upload',
+    'storage_compress_file', 'storage_copy_directory', 'storage_copy_file', 'storage_create_directory',
+    'storage_delete_directory', 'storage_delete_file', 'storage_discard_job_work',
+    'storage_empty_trash', 'storage_evict_file', 'storage_evict_files', 'storage_export_file',
+    'storage_hydrate_file', 'storage_move_directory', 'storage_offload_file', 'storage_prepare_upload',
+    'storage_rename_file', 'storage_repair_file', 'storage_restore_file', 'storage_restore_trash',
+    'storage_restore_version', 'storage_retry_job', 'storage_revoke_share', 'storage_run_pending_jobs',
+    'storage_run_pending_watches', 'storage_save_file', 'storage_scan_watch', 'storage_set_metadata',
+    'storage_set_quota', 'storage_share_file', 'storage_sign_upload_part', 'storage_trash_file',
+    'storage_unwatch', 'storage_update_file', 'storage_upload_part', 'storage_write_text',
+}
 VERSION = '2025-06-18'
 INIT = {'jsonrpc':'2.0','id':1,'method':'initialize','params':{'protocolVersion':VERSION,'capabilities':{},'clientInfo':{'name':'usm-integration-test','version':'1.0'}}}
 
@@ -43,11 +60,12 @@ def require(condition, message):
         raise CheckError(message)
 
 
-def assert_inventory(tools, realm):
+def assert_inventory(tools, realm, *, require_cloud=False):
     names = [t.get('name') for t in tools if isinstance(t, dict)]
     require(len(names) == len(tools) and all(isinstance(n,str) for n in names) and len(names) == len(set(names)), 'Malformed or duplicate tool name')
     cloud_tools = SANDBOX_CLOUD_READ | SANDBOX_CLOUD_WRITE
     cloud = cloud_tools & set(names) if realm == 'sandbox' else set()
+    require(not require_cloud or cloud, 'Cloud tool inventory is missing')
     require(not cloud or cloud == cloud_tools, 'Incomplete cloud file tool inventory')
     readonly = READ[realm] | (cloud & SANDBOX_CLOUD_READ)
     write = WRITE[realm] | (cloud & SANDBOX_CLOUD_WRITE)
@@ -68,6 +86,7 @@ def assert_inventory(tools, realm):
         ann = t.get('annotations',{})
         require(isinstance(ann,dict) and ann.get('readOnlyHint') is (name in readonly),name+': incorrect readOnlyHint')
     print(f'Inventory: {len(tools)} tools; {len(readonly)} read-only, {len(write)} write/action; schemas and annotations OK', flush=True)
+    return bool(cloud)
 
 
 def init_headers(extra, token=None):
@@ -166,7 +185,7 @@ def decode_tool_result(name,result):
     return value
 
 
-def check_read(session,realm):
+def check_read(session,realm,*,cloud=False):
     if realm=='sandbox':
         value=session.call('list_files',{'path':'.','limit':1})
         require(isinstance(value,dict) and isinstance(value.get('entries'),list) and isinstance(value.get('total'),int),'list_files: unexpected result')
@@ -180,6 +199,17 @@ def check_read(session,realm):
             and source.get('download_tool') == 'publish_artifact'
             for source in sources),
                 'open_file_manager: unexpected workspace tools')
+        require(any(isinstance(source,dict) and source.get('id')=='cloud'
+                    and source.get('available') is cloud for source in sources),
+                'open_file_manager: Cloud source does not match the tool inventory')
+        if cloud:
+            stats=session.call('storage_stats',{})
+            require(isinstance(stats,dict) and all(type(stats.get(key)) is int and stats[key]>=0
+                    for key in ('files','logical_bytes','encoded_cloud_bytes')), 'storage_stats: invalid counters')
+            health=session.call('storage_health',{})
+            require(isinstance(health,dict) and all(health.get(key) is True for key in ('catalog','cloud','provider')),
+                    'storage_health: catalog or provider unavailable')
+            print('Cloud owner statistics and provider health: OK',flush=True)
         info=session.call('system_info',{})
         require(isinstance(info,dict) and bool(info.get('job_id')),'system_info: runner did not return a job')
         info=wait_job(session,info)
@@ -261,6 +291,7 @@ def main():
     p=argparse.ArgumentParser(description=__doc__)
     p.add_argument('--realm',choices=['both','sandbox','maintenance'],default='both')
     p.add_argument('--read-only',action='store_true',help='Skip fixed sandbox command and temporary file round trip; does not certify write actions')
+    p.add_argument('--require-cloud',action='store_true',help='Require all Cloud tools during sandbox verification')
     args=p.parse_args()
     require(os.geteuid()==0,'Run using the operator task with sudo')
     realms=['sandbox','maintenance'] if args.realm=='both' else [args.realm]
@@ -275,8 +306,12 @@ def main():
                 expect_denied(url,extra,resource)
                 expect_denied(url,extra,resource,'invalid-test-token')
                 print('Missing / invalid token rejected: OK')
-                session=Session(url,extra,token); session.initialize(); assert_inventory(session.list_tools(),realm); check_read(session,realm)
-                renewed=Session(url,extra,refreshed); renewed.initialize(); assert_inventory(renewed.list_tools(),realm)
+                require_cloud=args.require_cloud and realm=='sandbox'
+                session=Session(url,extra,token); session.initialize()
+                cloud=assert_inventory(session.list_tools(),realm,require_cloud=require_cloud)
+                check_read(session,realm,cloud=cloud)
+                renewed=Session(url,extra,refreshed); renewed.initialize()
+                assert_inventory(renewed.list_tools(),realm,require_cloud=cloud or require_cloud)
                 print('Refreshed token accepted: OK')
                 if realm=='sandbox' and label=='public' and not args.read_only:
                     check_execution(renewed)

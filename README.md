@@ -99,6 +99,10 @@ Pour contrôler l’installation et la connexion OAuth de bout en bout, lancez
 Dans `open_file_manager`, **Local** affiche le contenu réel de `/workspace`.
 **Cloud** affiche les fichiers sauvegardés dans Backblaze B2 par
 [mcp-storage v0.7.0](https://github.com/mathias8dev/mcp-storage/releases/tag/v0.7.0).
+Le compte propriétaire d’Universal Sandbox peut aussi administrer ce catalogue
+depuis son MCP. `storage_stats` compte les fichiers et les octets du catalogue,
+`storage_health` vérifie son accès à B2 et `storage_get_quota` indique l’espace
+utilisé et réservé.
 
 ### Activer Cloud
 
@@ -311,6 +315,9 @@ première réponse. Suivez le `job_id` si la tâche continue.
 
 Les chemins `storage_*` désignent le catalogue Cloud. La source de
 `copy_workspace_file_to_cloud` est un chemin du workspace.
+Le gateway publie 66 outils du [catalogue mcp-storage](https://github.com/mathias8dev/mcp-storage/blob/v0.7.0/README.md#tool-catalog)
+pour le seul compte propriétaire. Les paramètres et les valeurs par défaut
+suivent le SDK et sont consultables via `tools/list`.
 
 | Outil | Arguments | Cas d’usage |
 | --- | --- | --- |
@@ -323,6 +330,27 @@ Les chemins `storage_*` désignent le catalogue Cloud. La source de
 | `storage_read_text` | `path` | Lisez un document UTF-8 d’au plus 256 Kio. |
 | `storage_list_trash` | `cursor=null`, `limit=50` | Consultez les fichiers en corbeille du catalogue. |
 | `storage_list_versions` | `path`, `cursor=null`, `limit=50` | Retrouvez les révisions d’un fichier sauvegardé avec historique. |
+| `storage_stats`, `storage_get_quota`, `storage_health`, `storage_transfer_diagnostics` | Aucun | Consultez les volumes, le quota, l’état de B2 et les compteurs de transferts. |
+| `storage_analyze_usage`, `storage_find_duplicates` | `cursor=null`, `limit=100`, avec `directory=""` pour l’analyse | Ventilez la taille par chemin ou repérez le contenu partagé. |
+| `storage_audit_recovery` | `limit=100`, `cursor=null`, `repair=false` | Vérifiez les références permettant de reconstruire le catalogue. `repair=true` applique les réparations disponibles. |
+| `storage_repair_file`, `storage_evict_files` | `path` ou `paths` | Réparez un fichier ou libérez des répliques locales du SDK après vérification de B2. |
+| `storage_list_jobs`, `storage_job_status` | `limit=100`, `after=null` ou `ident` | Suivez les transferts durables et les octets confirmés. |
+| `storage_watch_status`, `storage_scan_watch`, `storage_unwatch` | `watch`, avec `limit=100`, `force=false` pour un scan | Consultez ou pilotez une surveillance déjà enregistrée par l’hôte. |
+| `storage_backup_status` | Aucun | Consultez l’état d’une planification de sauvegarde. |
+
+L’import d’URL nécessite une liste d’origines autorisées. La création, la liste,
+la restauration et la vérification des snapshots Restic nécessitent un dépôt
+Restic et son exécutable. Ces deux configurations sont absentes du gateway
+actuel. Pour relancer une copie depuis `/workspace`, réutilisez
+`copy_workspace_file_to_cloud` avec le chemin source.
+
+Après déploiement d’un gateway avec B2, vérifiez l’inventaire et appelez
+`storage_stats` et `storage_health` avec une session propriétaire.
+
+```bash
+sudo /opt/universal-sandbox/maintenance-venv/bin/python scripts/check-mcp-integration.py \
+  --realm sandbox --read-only --require-cloud
+```
 
 </details>
 

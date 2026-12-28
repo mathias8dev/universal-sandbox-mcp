@@ -39,19 +39,19 @@ def test_upgrades_the_legacy_catalog_and_cold_recovers_with_versions(cloud_archi
     cloud = cloud_files.register_cloud_files(FastMCP("migration"), root, {})
     assert cloud is not None
     assert (remote / cloud_catalog.SDK_CHECKPOINT).is_file()
-    assert cloud.reader.read(first.path) == b"before"
-    second = cloud.writer.save(first.path, b"after", replace_sha256=first.sha256)
-    cloud.close()
+    assert cloud.storage.read(first.path) == b"before"
+    second = cloud.storage.save(first.path, b"after", replace_sha256=first.sha256)
+    cloud.storage.close()
     assert manifest.read_bytes() == legacy
 
     cold = cloud_files.register_cloud_files(FastMCP("recovery"), tmp_path / "new-volume", {})
     assert cold is not None
-    assert cold.reader.read(first.path) == b"after"
-    (prior,) = cold.reader.versions.list_versions(first.path).entries
+    assert cold.storage.read(first.path) == b"after"
+    (prior,) = cold.storage.versions.list_versions(first.path).entries
     assert prior.file.sha256 == first.sha256
-    cold.writer.versions.restore_version(first.path, prior.id, second.sha256)
-    assert cold.reader.read(first.path) == b"before"
-    cold.close()
+    cold.storage.versions.restore_version(first.path, prior.id, second.sha256)
+    assert cold.storage.read(first.path) == b"before"
+    cold.storage.close()
 
 
 def test_refuses_to_replace_legacy_recovery_with_a_partial_catalog(cloud_archive, tmp_path):
@@ -79,5 +79,5 @@ def test_empty_legacy_placeholder_allows_startup(cloud_archive, tmp_path):
     assert cloud is not None
     assert not manifest.exists()
     assert (remote / cloud_catalog.SDK_CHECKPOINT).is_file()
-    assert cloud.reader.list_files().files == []
-    cloud.close()
+    assert cloud.storage.list_files().files == []
+    cloud.storage.close()

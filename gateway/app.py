@@ -288,7 +288,7 @@ if catalog_subdir:
         raise ValueError('The Cloud catalog directory must not be a symlink')
 CLOUD_STORAGE = register_cloud_files(mcp, CLOUD_ROOT, META)
 CLOUD_COPIES = CloudCopies(
-    CLOUD_STORAGE.root, CLOUD_STORAGE.writer,
+    CLOUD_STORAGE.root, CLOUD_STORAGE.storage,
     RunnerFiles(RUNNER, RUNNER_HEADERS, timeout_for('GATEWAY_TRANSFER_TIMEOUT')),
 ) if CLOUD_STORAGE is not None else None
 
@@ -353,8 +353,8 @@ register_file_manager(
 async def lifespan(app):
     with ExitStack() as services:
         if CLOUD_STORAGE is not None:
-            services.callback(CLOUD_STORAGE.close)
-            services.enter_context(CLOUD_STORAGE.writer.admin.periodic_cleanup())
+            services.callback(CLOUD_STORAGE.storage.close)
+            services.enter_context(CLOUD_STORAGE.storage.admin.periodic_cleanup())
         if CLOUD_COPIES is not None:
             services.enter_context(CLOUD_COPIES.worker())
         async with mcp.session_manager.run():
