@@ -1,5 +1,7 @@
 from __future__ import annotations
 from contextlib import asynccontextmanager, ExitStack
+import logging
+from dataclasses import asdict
 import os, shlex, asyncio, base64, hashlib, hmac, json, mimetypes, re
 from pathlib import Path, PurePosixPath
 from typing import Annotated, Literal
@@ -10,6 +12,7 @@ from fastapi.responses import JSONResponse, StreamingResponse
 from mcp.server.fastmcp import FastMCP, Image
 from mcp.server.transport_security import TransportSecuritySettings
 from mcp.server.fastmcp.exceptions import ToolError
+from mcp_storage.tools import strict_tool
 from mcp_storage import StorageError, UploadPolicy
 from mcp_storage.file_manager import CatalogSource, FileCopy, FileSource, register_file_manager
 from mcp.types import ToolAnnotations, CallToolResult, TextContent, ResourceLink, EmbeddedResource, BlobResourceContents
@@ -131,9 +134,10 @@ async def create_workspace(name:str)->dict:
     return await call('create_workspace',name=name)
 
 @mcp.tool(meta=META,annotations=READ)
-async def list_files(path:str='.',offset:int=0,limit:int=200)->CallToolResult:
+async def list_files(path:str='.',offset:int=0,limit:int=200,revision:str|None=None)->CallToolResult:
     """List files and directories within /workspace, including hidden files. limit=0 requests all."""
-    return structured_file_result(await call('list_files',path=path,offset=offset,limit=limit))
+    fence = {} if revision is None else {'revision':revision}
+    return structured_file_result(await call('list_files',path=path,offset=offset,limit=limit,**fence))
 
 @mcp.tool(meta=META,annotations=READ)
 async def read_file(path:str,offset:int=0,limit:int=16384,encoding:str='text')->CallToolResult:
@@ -286,11 +290,38 @@ if catalog_subdir:
     CLOUD_ROOT = CLOUD_ROOT / catalog_subdir
     if CLOUD_ROOT.is_symlink():
         raise ValueError('The Cloud catalog directory must not be a symlink')
-CLOUD_STORAGE = register_cloud_files(mcp, CLOUD_ROOT, META)
-CLOUD_COPIES = CloudCopies(
-    CLOUD_STORAGE.root, CLOUD_STORAGE.storage,
-    RunnerFiles(RUNNER, RUNNER_HEADERS, timeout_for('GATEWAY_TRANSFER_TIMEOUT')),
-) if CLOUD_STORAGE is not None else None
+WORKSPACE = RunnerFiles(RUNNER, RUNNER_HEADERS, timeout_for('GATEWAY_TRANSFER_TIMEOUT'))
+CLOUD_EXPECTED = any(value and key.startswith(("UNIVERSAL_SANDBOX_B2_", "UNIVERSAL_SANDBOX_STORAGE_KEYRING"))
+                     for key, value in os.environ.items())
+CLOUD_STORAGE = None
+CLOUD_COPIES = None
+
+
+async def restore_cloud_file_to_workspace(path: str, destination: str | None = None,
+                                          expected_sha256: str | None = None) -> CallToolResult:
+    """Queue a verified restore without overwriting a workspace file. Follow storage_job_status."""
+    if CLOUD_STORAGE is None:
+        raise ToolError('Cloud storage is unavailable')
+    try:
+        job = await asyncio.to_thread(CLOUD_STORAGE.storage.jobs.restore, path, path if destination is None else destination,
+                                      provider="workspace", expected_sha256=expected_sha256)
+        return structured_file_result(asdict(job))
+    except StorageError as exc:
+        raise ToolError(str(exc)) from None
+    except Exception:
+        raise ToolError("Could not schedule restore") from None
+
+
+async def release_workspace_file(path: str, expected_sha256: str) -> CallToolResult:
+    """Remove only the exact workspace original of a reverified, recoverable Cloud copy."""
+    if CLOUD_COPIES is None:
+        raise ToolError("Cloud storage is unavailable")
+    try:
+        return structured_file_result(await asyncio.to_thread(CLOUD_COPIES.release, path, expected_sha256))
+    except StorageError as exc:
+        raise ToolError(str(exc)) from None
+    except Exception:
+        raise ToolError("Could not confirm workspace release") from None
 
 
 async def copy_workspace_file_to_cloud(
@@ -322,12 +353,37 @@ async def cloud_copy_status(path: str) -> CallToolResult:
     return structured_file_result(result.payload())
 
 
-if CLOUD_COPIES is not None:
-    mcp.add_tool(
+def _bind_copy_tools(server):
+    server.add_tool(restore_cloud_file_to_workspace, meta=META, annotations=NET)
+    server.add_tool(release_workspace_file, meta=META, annotations=SHELL)
+    server.add_tool(
         copy_workspace_file_to_cloud, meta=META,
         annotations=ToolAnnotations(readOnlyHint=False, destructiveHint=True, openWorldHint=True),
     )
-    mcp.add_tool(cloud_copy_status, meta=META, annotations=READ)
+    server.add_tool(cloud_copy_status, meta=META, annotations=READ)
+
+    for fn in (restore_cloud_file_to_workspace, release_workspace_file, copy_workspace_file_to_cloud, cloud_copy_status):
+        strict_tool(server, fn.__name__)
+
+
+def prepare_cloud():
+    # Build the entire registration away from the live MCP. No partially
+    # published toolset if a local queue fails to open or the provider is down.
+    candidate = FastMCP("Cloud registration")
+    cloud = None
+    try:
+        cloud = register_cloud_files(candidate, CLOUD_ROOT, META, WORKSPACE)
+        if cloud is None:
+            return None
+        copies = CloudCopies(cloud.root, cloud.storage, WORKSPACE)
+        _bind_copy_tools(candidate)
+        return cloud, copies, candidate
+    except Exception as exc:
+        if cloud is not None:
+            cloud.storage.close()
+        logging.error("Unable to initialize Cloud workers (%s)", type(exc).__name__)
+        return None
+
 
 register_file_manager(
     mcp,
@@ -345,20 +401,76 @@ register_file_manager(
             unavailable='Cloud files appear here once Backblaze B2 is configured for this sandbox.',
         ),
     ],
-    copies=[FileCopy('local', 'cloud', copy_workspace_file_to_cloud.__name__, cloud_copy_status.__name__)],
+    copies=[FileCopy('local', 'cloud', copy_workspace_file_to_cloud.__name__, cloud_copy_status.__name__,
+                     restore_tool=restore_cloud_file_to_workspace.__name__, release_tool=release_workspace_file.__name__)],
+    connect_domains=[domain.strip() for domain in os.getenv("UNIVERSAL_SANDBOX_UPLOAD_ORIGINS", "").split(",") if domain.strip()],
 )
+
+
+for registered in mcp._tool_manager.list_tools():
+    strict_tool(mcp, registered.name)
+
+
+async def connect_cloud(services):
+    global CLOUD_STORAGE, CLOUD_COPIES
+    # Shield startup so cancellation cannot orphan an open storage handle.
+    opening = asyncio.create_task(asyncio.to_thread(prepare_cloud))
+    try:
+        prepared = await asyncio.shield(opening)
+    except asyncio.CancelledError:
+        prepared = await opening
+        if prepared:
+            prepared[0].storage.close()
+        raise
+    if prepared is None:
+        return
+    cloud, copies, candidate = prepared
+    with ExitStack() as stage:
+        stage.callback(cloud.storage.close)
+        try:
+            stage.enter_context(cloud.storage.admin.periodic_cleanup())
+            stage.enter_context(copies.worker())
+            # FastMCP exposes no batch registration method. Switch managers on
+            # the event loop so list_tools can only see a complete inventory.
+            previous = mcp._tool_manager
+            manager = type(previous)(tools=previous.list_tools() + candidate._tool_manager.list_tools())
+        except Exception as exc:
+            logging.error("Unable to start Cloud workers (%s)", type(exc).__name__)
+            return
+        CLOUD_STORAGE, CLOUD_COPIES = cloud, copies
+        mcp._tool_manager = manager
+        def disconnect():
+            global CLOUD_STORAGE, CLOUD_COPIES
+            mcp._tool_manager = previous
+            CLOUD_STORAGE = CLOUD_COPIES = None
+        stage.callback(disconnect)
+        services.enter_context(stage.pop_all())
+
+
+async def reconnect(services):
+    delay = 2
+    while CLOUD_STORAGE is None:
+        await asyncio.sleep(delay)
+        await connect_cloud(services)
+        if CLOUD_STORAGE is not None:
+            logging.info("Restored cloud storage connection")
+            return
+        delay = min(60, delay * 2)
 
 
 @asynccontextmanager
 async def lifespan(app):
     with ExitStack() as services:
-        if CLOUD_STORAGE is not None:
-            services.callback(CLOUD_STORAGE.storage.close)
-            services.enter_context(CLOUD_STORAGE.storage.admin.periodic_cleanup())
-        if CLOUD_COPIES is not None:
-            services.enter_context(CLOUD_COPIES.worker())
-        async with mcp.session_manager.run():
-            yield
+        await connect_cloud(services)
+        retry = asyncio.create_task(reconnect(services)) if CLOUD_EXPECTED and CLOUD_STORAGE is None else None
+        try:
+            async with mcp.session_manager.run():
+                yield
+        finally:
+            if retry:
+                retry.cancel()
+                await asyncio.gather(retry, return_exceptions=True)
+
 
 app=FastAPI(title='Universal Sandbox MCP',lifespan=lifespan,docs_url=None,redoc_url=None,openapi_url=None)
 
@@ -380,11 +492,38 @@ async def authenticate_mcp(request:Request,call_next):
 def resource_metadata():
     return {'resource':RESOURCE,'authorization_servers':[ISSUER],'scopes_supported':[SCOPE],'bearer_methods_supported':['header'],'resource_name':'Universal Sandbox'}
 
-@app.get('/health')
-def health(): return {'ok':True,'mcp':RESOURCE}
+@app.get('/live')
+def live():
+    # A provider outage should not restart a working workspace and interrupt jobs.
+    status = CLOUD_COPIES.health(probe=False) if CLOUD_COPIES else None
+    healthy = status is None or (status["worker_alive"] and not status["scheduler_stalled"])
+    return JSONResponse({"ok": healthy}, status_code=200 if healthy else 503)
 
-@app.api_route('/artifacts/{token}',methods=['GET','HEAD'])
-async def artifact(token:str,request:Request):
+
+@app.get('/health')
+def health():
+    if CLOUD_COPIES is None:
+        status = {"ok": not CLOUD_EXPECTED, "configured": CLOUD_EXPECTED}
+    else:
+        status = CLOUD_COPIES.health(probe=False)
+        status["configured"] = True
+        try:
+            admin = CLOUD_STORAGE.storage.admin.health()
+            monitored = hasattr(CLOUD_STORAGE.storage.backups, "has_errors")
+            status["watch_errors"] = not admin.get("watches", True) if monitored else None
+            status["history_ok"] = admin.get("history", True) if monitored else None
+            status["runner_compatible"] = WORKSPACE.compatible()
+            status["ok"] = status["ok"] and status["runner_compatible"]
+            status["degraded"] = not monitored or status["watch_errors"] or not status["history_ok"]
+        except Exception as exc:
+            status.update(ok=False, provider_error=type(exc).__name__)
+    return JSONResponse(
+        {"ok": status["ok"], "mcp": RESOURCE, "storage": status}, status_code=200 if status["ok"] else 503
+    )
+
+
+@app.api_route('/artifacts/{token}', methods=['GET', 'HEAD'])
+async def artifact(token: str, request: Request):
     try: claims=capability_claims(KEY,token,'download'); path=claims['path']
     except ValueError as e: raise HTTPException(403,str(e)) from e
     # Reuse the runner's FileResponse range support. Never forward cookies,

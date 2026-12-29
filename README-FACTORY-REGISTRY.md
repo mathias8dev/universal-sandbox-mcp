@@ -35,7 +35,7 @@ du MCP Maintenance lui-même évoluent.
 | `search_mcps(query)` | Recherche par alias, nom d'outil connu, descriptions déjà découvertes. Vide = catalogue. |
 | `discover_mcp_tools(name)` | Handshake MCP réel, toutes les pages de `tools/list`, schémas, annotations, empreintes et autorisations. |
 | `describe_mcp_tool(name, tool_name)` | Schéma à jour d'un outil précis. |
-| `check_mcp_health(name)` | Handshake + inventaire, pas une preuve d'inférence ou de disponibilité métier. |
+| `check_mcp_health(name)` | Vérifie la connexion et les outils. Si le schéma annonce `storage_ok` et que le `ping` actuel est autorisé en lecture, vérifie aussi cet indicateur. L’inférence reste à tester séparément. |
 | `refresh_mcp_registry(name?)` | Actualisation des informations découvertes ; sans nom, tous les services actifs. |
 | `list_mcp_dependencies(name)` | Dépendances explicitement déclarées par l'opérateur. |
 | `register_external_mcp(name)` | Active un alias externe préconfiguré par l'opérateur, après handshake réel. |

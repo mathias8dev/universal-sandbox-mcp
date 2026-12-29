@@ -35,9 +35,11 @@ SANDBOX_CLOUD_READ = {
     'storage_get_quota', 'storage_health', 'storage_job_status', 'storage_list_files',
     'storage_list_jobs', 'storage_list_trash', 'storage_list_versions', 'storage_read_text',
     'storage_stats', 'storage_transfer_diagnostics', 'storage_transfer_status', 'storage_tree',
-    'storage_verify_integrity', 'storage_watch_status',
+    'storage_verify_integrity', 'storage_watch_status', 'storage_list_watches',
 }
 SANDBOX_CLOUD_WRITE = {
+    'storage_watch_folder', 'storage_update_watch', 'storage_pause_watch', 'storage_resume_watch',
+    'release_workspace_file', 'restore_cloud_file_to_workspace',
     'copy_workspace_file_to_cloud', 'storage_abort_upload', 'storage_append_file',
     'storage_archive_file', 'storage_audit_recovery', 'storage_batch_operations', 'storage_cancel_job',
     'storage_cleanup', 'storage_clear_cache', 'storage_collect_garbage', 'storage_complete_upload',
@@ -60,10 +62,12 @@ def require(condition, message):
         raise CheckError(message)
 
 
-def assert_inventory(tools, realm, *, require_cloud=False):
+def assert_inventory(tools, realm, *, require_cloud=False, encrypted=False):
     names = [t.get('name') for t in tools if isinstance(t, dict)]
     require(len(names) == len(tools) and all(isinstance(n,str) for n in names) and len(names) == len(set(names)), 'Malformed or duplicate tool name')
     cloud_tools = SANDBOX_CLOUD_READ | SANDBOX_CLOUD_WRITE
+    if encrypted:
+        cloud_tools = cloud_tools - {"storage_export_file", "storage_sign_upload_part", "storage_share_file", "storage_revoke_share"}
     cloud = cloud_tools & set(names) if realm == 'sandbox' else set()
     require(not require_cloud or cloud, 'Cloud tool inventory is missing')
     require(not cloud or cloud == cloud_tools, 'Incomplete cloud file tool inventory')
@@ -72,10 +76,21 @@ def assert_inventory(tools, realm, *, require_cloud=False):
     expected = readonly | write
     missing, extra = expected - set(names), set(names) - expected
     require(not missing and not extra, 'Tool inventory mismatch: missing='+','.join(sorted(missing))+'; unexpected='+','.join(sorted(extra)))
+    contracts = {
+        "storage_watch_folder":{"policy","provider","delete_remote","release_local","exclude","interval_seconds"},
+        "storage_update_watch":{"policy","watch","delete_remote","release_local"},
+        "storage_set_metadata":{"expected_metadata","expected_sha256"},
+        "storage_list_jobs":{"recent_first","after","limit"},
+        "copy_workspace_file_to_cloud":{"policy","mode","destination"},
+        "list_files":{"revision","offset","limit"},
+    }
     for t in tools:
         name = t['name']
         schema = t.get('inputSchema')
         require(isinstance(schema, dict) and schema.get('type')=='object', name+': missing object inputSchema')
+        if cloud and name in contracts:
+            require(contracts[name]<=set(schema.get("properties",{})) and schema.get("additionalProperties") is False,
+                    name+": storage contract is out of date")
         try:
             Draft202012Validator.check_schema(schema)
             if 'outputSchema' in t:
@@ -207,7 +222,7 @@ def check_read(session,realm,*,cloud=False):
             require(isinstance(stats,dict) and all(type(stats.get(key)) is int and stats[key]>=0
                     for key in ('files','logical_bytes','encoded_cloud_bytes')), 'storage_stats: invalid counters')
             health=session.call('storage_health',{})
-            require(isinstance(health,dict) and all(health.get(key) is True for key in ('catalog','cloud','provider')),
+            require(isinstance(health,dict) and all(health.get(key) is True for key in ('catalog','cloud','provider')) and all(item is True for item in health.values()),
                     'storage_health: catalog or provider unavailable')
             print('Cloud owner statistics and provider health: OK',flush=True)
         info=session.call('system_info',{})
@@ -220,6 +235,16 @@ def check_read(session,realm,*,cloud=False):
         for name in ('runner','gateway','keycloak','db'):
             item=value['services'].get(name,{})
             require(item.get('status')=='running' and item.get('health') in (None,'healthy'),name+': service is not running/healthy')
+        storage=value["services"]["gateway"].get("storage",{})
+        if cloud:
+            require(isinstance(storage, dict) and storage.get("configured") is True
+                    and storage.get("degraded") is False,
+                    "Gateway storage must confirm a configured, healthy Cloud provider")
+        if storage:
+            require(isinstance(storage, dict), "Invalid gateway storage status")
+            require(storage.get("ok") is True and not storage.get("degraded")
+                    and (not storage.get("configured") or storage.get("runner_compatible") is True),
+                    "Gateway storage or runner bridge is unavailable")
         value=session.call('list_mcps',{})
         require(isinstance(value,list),'list_mcps: expected list')
         print(f'Child MCP registry: OK ({len(value)} entries)',flush=True)
@@ -292,7 +317,13 @@ def main():
     p.add_argument('--realm',choices=['both','sandbox','maintenance'],default='both')
     p.add_argument('--read-only',action='store_true',help='Skip fixed sandbox command and temporary file round trip; does not certify write actions')
     p.add_argument('--require-cloud',action='store_true',help='Require all Cloud tools during sandbox verification')
+    p.add_argument('--encrypted',action='store_true',help='Require the protected Cloud profile without signed data links')
     args=p.parse_args()
+    settings = Path("/opt/universal-sandbox/control/.env")
+    config = settings.read_text().splitlines() if settings.is_file() else []
+    configured = {line.partition("=")[0] for line in config if line.partition("=")[2].strip()}
+    encrypted = args.encrypted or bool(configured & {"UNIVERSAL_SANDBOX_STORAGE_KEYRING","UNIVERSAL_SANDBOX_STORAGE_KEYRING_FILE"})
+    cloud_expected = args.require_cloud or encrypted or any(key.startswith("UNIVERSAL_SANDBOX_B2_") for key in configured)
     require(os.geteuid()==0,'Run using the operator task with sudo')
     realms=['sandbox','maintenance'] if args.realm=='both' else [args.realm]
     contexts={}; failures=[]
@@ -306,12 +337,12 @@ def main():
                 expect_denied(url,extra,resource)
                 expect_denied(url,extra,resource,'invalid-test-token')
                 print('Missing / invalid token rejected: OK')
-                require_cloud=args.require_cloud and realm=='sandbox'
+                require_cloud=cloud_expected and realm=='sandbox'
                 session=Session(url,extra,token); session.initialize()
-                cloud=assert_inventory(session.list_tools(),realm,require_cloud=require_cloud)
-                check_read(session,realm,cloud=cloud)
+                cloud=assert_inventory(session.list_tools(),realm,require_cloud=require_cloud, encrypted=encrypted)
+                check_read(session,realm,cloud=cloud or cloud_expected)
                 renewed=Session(url,extra,refreshed); renewed.initialize()
-                assert_inventory(renewed.list_tools(),realm,require_cloud=cloud or require_cloud)
+                assert_inventory(renewed.list_tools(),realm,require_cloud=cloud or require_cloud,encrypted=encrypted)
                 print('Refreshed token accepted: OK')
                 if realm=='sandbox' and label=='public' and not args.read_only:
                     check_execution(renewed)

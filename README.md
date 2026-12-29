@@ -98,7 +98,7 @@ Pour contrôler l’installation et la connexion OAuth de bout en bout, lancez
 
 Dans `open_file_manager`, **Local** affiche le contenu réel de `/workspace`.
 **Cloud** affiche les fichiers sauvegardés dans Backblaze B2 par
-[mcp-storage v0.7.0](https://github.com/mathias8dev/mcp-storage/releases/tag/v0.7.0).
+[mcp-storage](https://github.com/mathias8dev/mcp-storage).
 Le compte propriétaire d’Universal Sandbox peut aussi administrer ce catalogue
 depuis son MCP. `storage_stats` compte les fichiers et les octets du catalogue,
 `storage_health` vérifie son accès à B2 et `storage_get_quota` indique l’espace
@@ -127,8 +127,8 @@ local, laissez les cinq valeurs vides.
 
 Le bouton **Copy to Cloud** envoie un fichier au même chemin relatif. Il
 réutilise une copie identique vérifiée et signale un conflit si le contenu
-diffère. Pour choisir un autre chemin ou une autre politique, utilisez
-`copy_workspace_file_to_cloud` avec `destination` et `policy`.
+diffère. Le panneau permet aussi de choisir la destination, la politique
+et le mode. Les mêmes choix sont disponibles avec `copy_workspace_file_to_cloud`.
 
 | Politique | Résultat |
 | --- | --- |
@@ -149,7 +149,14 @@ mettre à jour un rendu Cloud en gardant son historique.
 ```
 
 Interrogez `cloud_copy_status` avec `path="projet/rendu.mp4"`. Le statut
-`copied` confirme la vérification du fichier et de sa référence dans B2.
+`copied` indique une sauvegarde vérifiée au moment de la publication.
+`historical=true` identifie un reçu issu de l’historique des transferts.
+`current` compare la révision du runner, le catalogue et la taille de l’objet
+chez le fournisseur. La valeur `null` signale un contrôle impossible ou en cours.
+Ce contrôle rapide ne relit pas le contenu. Pour retirer l’original,
+utilisez `release_workspace_file` avec le SHA-256 du reçu. Cette action
+contrôle à nouveau le catalogue B2, les octets et la révision du runner.
+`storage_evict_file` concerne seulement une réplique interne du SDK.
 Interrogez `storage_list_versions` avec le chemin Cloud
 `productions/rendu.mp4` pour retrouver les révisions.
 
@@ -157,17 +164,118 @@ Le mode `direct` par défaut calcule les empreintes dans le runner et lit ses
 plages pour les envoyer à B2 au format brut. Le volume `cloud-catalog` conserve
 le catalogue et les informations de reprise. Après une interruption, le SDK
 reprend les parties manquantes si la version source est toujours disponible.
+Pour deux révisions brutes sans chiffrement applicatif, les parties identiques
+peuvent être copiées par le fournisseur. Seules les parties modifiées transitent
+alors par le gateway à l’envoi. Chaque révision reste un objet complet. Les
+objets compressés, chiffrés ou sans index compatible et les fournisseurs sans
+copie par plages utilisent un envoi classique.
 
 Choisissez `mode="snapshot"` pour figer la source dans une copie temporaire
 avant l’envoi. Ce mode utilise de l’espace sur le volume `cloud-catalog` et
-conserve la compression automatique.
+conserve la compression automatique. Après annulation, vous pouvez encore
+relancer le job avec sa copie de travail. Utilisez `storage_discard_job_work`
+pour la supprimer explicitement. Après validation de la révision, le SDK
+termine la publication en attente même si une annulation arrive entre-temps.
+
+### Surveiller un dossier
+
+Dans **Cloud → Storage**, choisissez **Watch a folder**. Pour le même résultat
+avec le MCP, appelez `storage_watch_folder` avec les arguments suivants.
+
+```json
+{
+  "source": "projets/film",
+  "destination": "productions/film",
+  "policy": "versioned",
+  "interval_seconds": 300,
+  "exclude": ["**/node_modules/**", "**/*.tmp"],
+  "delete_remote": false,
+  "release_local": false
+}
+```
+
+La source est relative à `/workspace`. Une chaîne vide sélectionne la racine.
+Le gateway traite automatiquement les scans et les transferts. Conservez
+l’identifiant `id`. Pour garder uniquement les futures dernières versions
+vérifiées, appelez `storage_update_watch` avec `watch` et `policy="latest_only"`.
+Les jobs déjà admis gardent leur politique. `storage_scan_watch` déclenche une
+page de découverte avec la configuration enregistrée. Répétez si le résultat
+est `false`. Le résultat `true` indique une découverte terminée, suspendue ou
+pas encore due. Consultez ensuite `storage_watch_status` et `storage_list_jobs`
+pour vérifier les publications et les erreurs.
+
+Après une reprise, les compteurs peuvent encore inclure les transferts
+d’avant la pause. Pour vérifier le nouveau passage, attendez que `generation`
+dépasse sa valeur à la pause, que `scanning=false` et que `next_at` soit
+positif. Contrôlez aussi `error` et les jobs associés.
+
+Par défaut, une suppression locale laisse le Cloud intact. `delete_remote=true`
+met en corbeille les fichiers liés disparus après un scan complet. Les absences
+déjà enregistrées avant l’activation et les originaux libérés explicitement
+restent protégés. En cas d’échec de publication d’une configuration, conservez
+le volume. Le worker réessaie la publication avant d’appliquer le changement.
+`release_local=true` libère les originaux après vérification. Les deux options
+s’excluent. Le premier scan adopte une destination occupée uniquement si les
+octets sont identiques et que la politique autorise cette adoption.
+
+### Restaurer dans la VM
+
+Appelez `restore_cloud_file_to_workspace` avec `path="productions/film/rendu.mp4"`,
+`destination="recuperation/rendu.mp4"` et, si souhaité, `expected_sha256`.
+Interrogez `storage_job_status` avec `ident` égal à l’`id` retourné. Le runner
+reprend les blocs vérifiés et publie le fichier après contrôle du SHA-256.
+Une interruption temporaire conserve les blocs vérifiés pour la reprise.
+L’annulation supprime les blocs temporaires du job. Après un échec, utilisez
+`storage_retry_job` pour reprendre ou `storage_discard_job_work` pour libérer
+ces blocs. Le fichier déjà publié reste intact.
+
+Une destination de contenu différent reste intacte. Pour une ancienne révision,
+utilisez d’abord `storage_restore_version` qui change la version courante du
+catalogue. `storage_restore_file` sert uniquement à désarchiver un chemin.
 
 ### Retrouver le catalogue Cloud
 
 Le catalogue local et les demandes de copie sont dans `/data/storage`, sur
 le volume `cloud-catalog`. Après perte du volume, le gateway peut reconstruire
 l’arborescence et l’historique à partir des références B2 sous
-`universal-sandbox/_mcs/v1/`.
+`universal-sandbox/_mcs/v1/`. Le quota, les configurations de surveillance
+logiques et les reçus des nouveaux transferts réussis sont conservés sous
+`_mcs/operations/v1/`. La reconstruction réimporte les reçus en lecture seule.
+`cloud_copy_status` vérifie séparément si l’original et la destination correspondent
+encore au reçu. Vérifiez les sources puis
+appelez `storage_resume_watch` pour chaque surveillance restaurée en pause.
+Les travaux interrompus et les copies temporaires dépendent du volume local.
+Vous pouvez relancer un scan pour vérifier les fichiers encore présents.
+Une surveillance restaurée reconnaît les fichiers qui lui sont associés. Si
+une autre opération a remplacé la destination, elle signale le conflit. Une
+ancienne référence sans association doit avoir un contenu identique pour
+être adoptée. Une limite de quota existante est publiée à la migration si
+elle manque sur B2. En cas de divergence, vérifiez quel catalogue fait foi
+avant de redémarrer les écritures.
+
+Le chiffrement côté SDK est facultatif. Pour un **nouveau préfixe vide**, injectez
+`UNIVERSAL_SANDBOX_STORAGE_KEYRING` ou indiquez le fichier secret monté dans le
+conteneur avec `UNIVERSAL_SANDBOX_STORAGE_KEYRING_FILE`. Le JSON contient
+`active` et un dictionnaire `keys` associant chaque identifiant de version à
+32 octets encodés en base64. Conservez toutes les versions utiles hors de la VM.
+Pour migrer un catalogue existant, recopiez vers une destination vierge et vérifiez
+la restauration avant de retirer l’ancienne. Le mode chiffré désactive les URL
+signées, les partages et les exports directs.
+`UNIVERSAL_SANDBOX_INLINE_BYTES` règle la taille des blocs MCP entre 256 Kio et
+8 Mio, avec 1 Mio par défaut. Pour les envois directs du navigateur en mode
+clair, renseignez les origines HTTPS de destination autorisées, séparées par
+des virgules, dans `UNIVERSAL_SANDBOX_UPLOAD_ORIGINS` et configurez CORS sur le bucket.
+
+`/health` renvoie HTTP 503 si le Cloud configuré ne démarre pas, si le fournisseur
+est indisponible, si le runner est incompatible ou si un worker échoue.
+Le champ `storage.degraded` signale aussi des erreurs de surveillance ou des
+reçus historiques illisibles. Les reçus valides restent consultables.
+Le gateway réessaie l’ouverture du catalogue. Maintenance utilise `/live`
+pour éviter de redémarrer le workspace à chaque panne du fournisseur. Elle
+utilise `/health` pour les anciens gateways qui répondent 404 à `/live`. Un rebuild annulé après échec est marqué
+`failed` dans `job_status` et conserve le résultat du rollback.
+Dans Maintenance, `infrastructure_status` expose la disponibilité du stockage
+sous `services.gateway.storage`. Une panne de B2 laisse le terminal accessible.
 
 Avant la première montée de version d’un gateway existant, sauvegardez son
 catalogue SQLite avec le gateway arrêté. La migration vérifie les entrées de
@@ -191,8 +299,8 @@ archive="$(mktemp -d)/exemple.zip"
 1. Dans Maintenance, appelez `prepare_mcp_upload` avec `name="exemple"`, puis
    envoyez l’archive avec `curl --fail --upload-file "$archive" 'URL_REÇUE'`.
 2. Appelez `deploy_mcp` avec `name="exemple"`, `upload_id_value` et
-   `container_port=8000`. Choisissez `persistent_data=true` pour monter un
-   volume dédié sur `/data`.
+   `container_port=8000`. Un volume dédié est monté sur `/data` par défaut.
+   Réservez `persistent_data=false` aux services sans état.
 3. Suivez le `job_id` avec `job_status`, puis vérifiez `check_mcp_health`.
    Utilisez `discover_mcp_tools` et `authorize_mcp_tools` pour autoriser
    les outils nécessaires dans Maintenance.
@@ -206,6 +314,15 @@ Placez les variables privées d’un enfant dans
 `sandbox-deploy` et les permissions `0600`. Pour programmer sa sauvegarde
 Restic, configurez le dépôt et `MCP_STORAGE_BACKUP_INTERVAL_SECONDS`.
 Consultez l’état avec `python /app/app.py backup-status` dans le conteneur.
+
+Le modèle Factory accepte `MCP_STORAGE_WATCH_ROOT` pour enregistrer un
+dossier absolu comme source `outputs`. L’opérateur privé peut définir des
+surveillances sous cette racine. Le `ping` du modèle rapporte leur état
+agrégé dans `storage_ok`. Autorisez ce `ping` en lecture sur la révision
+courante pour que Maintenance puisse le consulter.
+Si vous définissez `MCP_STORAGE_QUOTA_BYTES`, le plafond est fixé par la
+configuration et `storage_set_quota` est retiré de l’interface opérateur.
+Sans cette variable, l’opérateur peut modifier le quota persistant.
 
 [Registre et permissions](README-FACTORY-REGISTRY.md) ·
 [Sources et révisions](README-FACTORY-SOURCES.md) ·
@@ -231,8 +348,10 @@ En mode KVM, la reconstruction du runner redémarre la VM.
 | Données d’un MCP enfant | Volume `/data` si `persistent_data=true`, ou dépôt Restic si configuré. |
 
 `rollback_mcp` réactive une révision du MCP enfant sur le volume courant.
-Vérifiez la compatibilité des données et la restauration avant un retour
-arrière.
+Une ancienne image ne restaure ni le schéma ni l’état distant. Avant une
+migration, arrêtez les écritures et préservez ensemble le catalogue, la file
+et l’état distant correspondant. Pour revenir à un SDK incompatible, vérifiez
+cette restauration dans un volume et un préfixe isolés avant la bascule.
 
 ### Dépanner
 
@@ -261,7 +380,14 @@ de test.
 
 Pour qualifier une modification conjointe du gateway et du SDK avant sa
 publication, utilisez le checkout voisin de `mcp-storage` en ajoutant
-`PYTHONPATH="$PWD/../mcp-storage/src"` à la commande de tests.
+`PYTHONPATH="$PWD/../mcp-storage/src"` à la commande de tests. Répétez avec
+`PYTHONPATH` pointant vers le fichier wheel candidat. Les deux images utilisent
+la même release et la même empreinte dans leurs fichiers `requirements.txt`.
+Le gateway et la Factory utilisent `mcp-storage 0.9.0`. La version 0.8.0 ne
+fournit pas les contrôles de libération des fichiers surveillés. Avec cette
+ancienne version, le gateway refuse `release_workspace_file` et signale
+l’état dégradé. Vérifiez le contrat des outils avec `mise run verify:e2e`
+après mise à jour des deux dépendances.
 
 ## Référence des commandes
 
@@ -294,7 +420,7 @@ première réponse. Suivez le `job_id` si la tâche continue.
 | `list_terminals` | Aucun | Retrouvez les terminaux ouverts auxquels vous reconnecter. |
 | `close_terminal` | `terminal_id` | Fermez un terminal et les processus qui y tournent. |
 | `create_workspace` | `name` | Créez un répertoire pour organiser un projet sous `/workspace`. |
-| `list_files` | `path="."`, `offset=0`, `limit=200` | Parcourez un dossier. Utilisez `next_offset` pour la page suivante. |
+| `list_files` | `path="."`, `offset=0`, `limit=200`, `revision=null` | Renvoyez `revision` et `next_offset` à la page suivante. Si le dossier change, recommencez à zéro. |
 | `file_info` | `path` | Vérifiez le type et la taille d’un fichier avant de l’envoyer. |
 | `system_info` | Aucun | Inspectez l’environnement du runner, ses ressources et son disque. |
 | `read_file` | `path`, `offset=0`, `limit=16384`, `encoding="text"` | Lisez un journal par tranches ou utilisez `base64` pour du binaire. |
@@ -315,7 +441,10 @@ première réponse. Suivez le `job_id` si la tâche continue.
 
 Les chemins `storage_*` désignent le catalogue Cloud. La source de
 `copy_workspace_file_to_cloud` est un chemin du workspace.
-Le gateway publie 66 outils du [catalogue mcp-storage](https://github.com/mathias8dev/mcp-storage/blob/v0.7.0/README.md#tool-catalog)
+Le gateway présente 26 outils sans Cloud, 101 avec B2 en clair et 97 avec
+chiffrement côté SDK. Les quatre outils de partage, d’export et de signature
+directe sont absents du profil chiffré.
+Le gateway publie les outils du [catalogue mcp-storage](https://github.com/mathias8dev/mcp-storage#tool-catalog)
 pour le seul compte propriétaire. Les paramètres et les valeurs par défaut
 suivent le SDK et sont consultables via `tools/list`.
 
@@ -327,14 +456,34 @@ suivent le SDK et sont consultables via `tools/list`.
 | `storage_file_info` | `path` | Obtenez la taille, l’encodage et le SHA-256 d’une sauvegarde. |
 | `storage_exists` | `path` | Vérifiez si un chemin existe, y compris parmi les fichiers archivés. |
 | `storage_download_file` | `path`, `offset=0`, `length=65536`, `expected_sha256=null` | Téléchargez des blocs en base64. Pour les appels suivants, reprenez `next_offset` et le `file.sha256` initial. |
-| `storage_read_text` | `path` | Lisez un document UTF-8 d’au plus 256 Kio. |
+| `storage_tree` | `directory=""`, `cursor=null`, `limit=100` | Listez les chemins récursivement, y compris les archives et les dossiers vides. |
+| `storage_directory_size` | `directory=""` | Comparez la taille logique, la taille dédupliquée et les octets encodés. |
+| `storage_create_directory` | `path` | Conservez explicitement un dossier vide. |
+| `storage_move_directory`, `storage_copy_directory` | `path`, `destination` | Déplacez un dossier avec son historique ou copiez ses fichiers actifs vers un chemin libre. |
+| `storage_delete_directory` | `path`, `expected_files=0` | Vérifiez le nombre de fichiers, puis envoyez-les en corbeille et retirez les dossiers. |
+| `storage_hydrate_file` | `path` | Conservez une réplique vérifiée sur le volume du SDK. Pour restaurer dans la VM, utilisez `restore_cloud_file_to_workspace`. |
+| `storage_evict_file`, `storage_offload_file` | `path` | Libérez une réplique du SDK après contrôle distant. En mode hybride, `offload` publie d’abord la copie Cloud. |
+| `storage_read_text` | `path` | Lisez un document UTF-8 dans la limite de bloc configurée. |
 | `storage_list_trash` | `cursor=null`, `limit=50` | Consultez les fichiers en corbeille du catalogue. |
 | `storage_list_versions` | `path`, `cursor=null`, `limit=50` | Retrouvez les révisions d’un fichier sauvegardé avec historique. |
 | `storage_stats`, `storage_get_quota`, `storage_health`, `storage_transfer_diagnostics` | Aucun | Consultez les volumes, le quota, l’état de B2 et les compteurs de transferts. |
 | `storage_analyze_usage`, `storage_find_duplicates` | `cursor=null`, `limit=100`, avec `directory=""` pour l’analyse | Ventilez la taille par chemin ou repérez le contenu partagé. |
 | `storage_audit_recovery` | `limit=100`, `cursor=null`, `repair=false` | Vérifiez les références permettant de reconstruire le catalogue. `repair=true` applique les réparations disponibles. |
 | `storage_repair_file`, `storage_evict_files` | `path` ou `paths` | Réparez un fichier ou libérez des répliques locales du SDK après vérification de B2. |
-| `storage_list_jobs`, `storage_job_status` | `limit=100`, `after=null` ou `ident` | Suivez les transferts durables et les octets confirmés. |
+| `storage_list_jobs`, `storage_job_status` | `limit=100`, `after=null`, `recent_first=false` ou `ident` | Suivez les transferts, leur destination logique et les octets confirmés. Utilisez `recent_first=true` pour les dernières entrées de la file. |
+| `storage_watch_folder` | `source`, `destination`, `provider="workspace"` implicite, `policy="versioned"`, `interval_seconds=300`, `exclude=[]`, `release_local=false`, `delete_remote=false` | Enregistrez une surveillance persistante. |
+| `storage_list_watches` | `after=""`, `limit=100` | Reprenez avec le dernier identifiant. |
+| `storage_update_watch` | `watch` et les options à modifier parmi `policy`, `interval_seconds`, `exclude`, `release_local`, `delete_remote` | Gardez les associations déjà vérifiées. |
+| `storage_pause_watch`, `storage_resume_watch` | `watch` | Suspendez ou reprenez la découverte et la libération. |
+| `storage_retry_job`, `storage_cancel_job`, `storage_discard_job_work` | `ident` | Relancez un job, annulez-le ou libérez ses données de préparation après arrêt. |
+| `storage_run_pending_jobs`, `storage_run_pending_watches` | `limit=100`, `timeout=null` | Traitez la file partagée. La seconde commande ajoute la découverte et la libération. |
+| `storage_set_quota` | `limit_bytes` ou `null` | Réglez le plafond du catalogue ou retirez-le. |
+| `storage_verify_integrity` | `path` | Relisez le contenu et contrôlez le SHA-256 et la référence. |
+| `storage_compress_file` | `path`, `compression="archive"` | Réencodez la représentation commune aux fichiers identiques. |
+| `storage_clear_cache` | Aucun | Libérez le cache de lecture du SDK. |
+| `storage_cleanup`, `storage_collect_garbage`, `storage_empty_trash` | `limit=100` | Appliquez la rétention, collectez les objets sans référence ou videz définitivement la corbeille par lots. |
+| `restore_cloud_file_to_workspace` | `path`, `destination=null`, `expected_sha256=null` | Restaurez vers le même chemin relatif ou un chemin choisi dans le runner. |
+| `release_workspace_file` | `path`, `expected_sha256` | Libérez un original vérifié à partir de son reçu de copie. |
 | `storage_watch_status`, `storage_scan_watch`, `storage_unwatch` | `watch`, avec `limit=100`, `force=false` pour un scan | Consultez ou pilotez une surveillance déjà enregistrée par l’hôte. |
 | `storage_backup_status` | Aucun | Consultez l’état d’une planification de sauvegarde. |
 
@@ -373,7 +522,7 @@ les services gérés sont `runner`, `gateway`, `db`, `keycloak`,
 | `restore_kvm_snapshot` | `name` | Restaurez le disque du snapshot choisi. Maintenance arrête la VM et sauvegarde le disque courant avant le remplacement. |
 | `resize_kvm` | `cpus`, `ram_mb`, `disk_gb` | Changez le nombre de CPU ou la RAM, ou augmentez le disque. La VM redémarre. `cpus` et `ram_mb` acceptent aussi `"auto"`. |
 | `prepare_mcp_upload` | `name` | Obtenez une URL PUT à usage unique et un `upload_id` pour envoyer des sources ou un bundle. |
-| `deploy_mcp` | `name`, `upload_id_value`, `container_port=8000`, `persistent_data=false`, `gpu=false` | Construisez et publiez l’enfant après son contrôle MCP. Activez `persistent_data` pour monter `/data`. |
+| `deploy_mcp` | `name`, `upload_id_value`, `container_port=8000`, `persistent_data=true`, `gpu=false` | Construisez et publiez l’enfant après son contrôle MCP. Vous pouvez désactiver la persistance pour un nouvel enfant sans état. |
 | `job_status` | `job_id`, `offset=0`, `limit=65536` | Lisez les logs de build, de réparation ou de sauvegarde. Continuez avec `next_offset`. |
 | `list_mcps` | Aucun | Retrouvez les MCP enfants déployés et leurs URL. |
 | `mcp_logs` | `name`, `lines=100` | Diagnostiquez le conteneur actif d’un MCP enfant. |
@@ -407,9 +556,24 @@ du propriétaire → `invoke_mcp_read_tool` ou `invoke_mcp_tool`.
 <details>
 <summary>Modèle Python enfant — outils de stockage et commandes Restic</summary>
 
+Le modèle propose `python /app/app.py operator` en transport stdio privé
+pour les commandes de gestion. L’endpoint HTTP partagé conserve `factory:use`.
+Activez l’explorateur avec `MCP_STORAGE_EXPLORER=1`. Une configuration S3
+active la reconstruction par défaut, sauf en mode hybride. Pour choisir
+explicitement, utilisez `MCP_STORAGE_CLOUD_RECOVERY=1` ou `0`. La récupération
+impose des écritures distantes. Le chiffrement (`MCP_STORAGE_KEYRING` ou
+`MCP_STORAGE_KEYRING_FILE`) exige cette récupération.
+
 Par défaut, le modèle active `files,transfers,sharing,versioning`. Réglez
 `MCP_STORAGE_FEATURES` pour choisir les groupes. Les outils de partage,
 d’upload signé et de placement Cloud requièrent un stockage S3 configuré.
+Pour surveiller les productions d’un enfant, réglez `MCP_STORAGE_WATCH_ROOT`
+sur un dossier absolu existant, tel que `/data/outputs`, séparé de
+`/data/storage`. Dans le MCP opérateur, appelez `storage_watch_folder` avec
+`source=""`, `destination="productions"` et la politique voulue. L’enfant
+traite les scans et les transferts même après fermeture de la session opérateur.
+Sans racine configurée, la création de surveillances reste désactivée.
+
 Le pilotage des jobs et des dossiers surveillés, la vérification des snapshots
 et les outils d’administration nécessitent une inscription MCP opérateur
 distincte avec les permissions du SDK correspondantes. Pour un enfant
@@ -419,31 +583,31 @@ personnalisé, consultez son inventaire avec `discover_mcp_tools`.
 | --- | --- | --- |
 | `ping` | `message="hello"` | Vérifiez que le modèle enfant répond. |
 | `storage_list_files`, `storage_file_info`, `storage_download_file`, `storage_read_text`, `storage_exists`, `storage_list_trash`, `storage_list_versions` | Mêmes arguments que dans la section Cloud du Sandbox | Parcourez les fichiers, versions et éléments en corbeille du catalogue de cet enfant. |
-| `storage_write_text` | `path`, `text`, `expected_sha256=null` | Créez un texte UTF-8 ou mettez à jour une révision identifiée par son SHA-256. |
+| `storage_write_text` | `path`, `text`, `expected_sha256=null`, `policy="versioned"` | Créez un texte UTF-8 ou mettez à jour une révision identifiée par son SHA-256. |
 | `storage_save_file` | `path`, `data_base64`, `compression="auto"` | Créez un petit fichier binaire à un chemin libre. |
-| `storage_update_file` | `path`, `data_base64`, `expected_sha256`, `compression="auto"` | Remplacez le contenu et gardez la révision précédente. |
-| `storage_append_file` | `path`, `data_base64`, `expected_sha256` | Ajoutez des octets à une révision précise, par exemple à un journal. |
+| `storage_update_file` | `path`, `data_base64`, `expected_sha256`, `compression="auto"`, `policy="versioned"` | Remplacez le contenu avec la politique choisie. |
+| `storage_append_file` | `path`, `data_base64`, `expected_sha256`, `policy="versioned"` | Ajoutez des octets à une révision précise, par exemple à un journal. |
 | `storage_copy_file` | `path`, `destination` | Donnez un second nom à un fichier. Les octets sont partagés par déduplication. |
 | `storage_rename_file` | `path`, `destination` | Renommez un fichier et déplacez son historique avec lui. |
 | `storage_archive_file` | `path` | Masquez un fichier de la liste courante en le gardant dans les archives. |
 | `storage_restore_file` | `path` | Réaffichez un fichier archivé dans la liste courante. |
 | `storage_delete_file` | `path`, `expected_sha256` | Supprimez définitivement un chemin et son historique. Utilisez `storage_trash_file` pour une suppression récupérable. |
-| `storage_set_metadata` | `path`, `metadata`, `expected_sha256` | Remplacez les attributs textuels de la révision indiquée. |
+| `storage_set_metadata` | `path`, `metadata`, `expected_sha256`, `expected_metadata=null` | Fournissez les anciens attributs pour détecter une édition concurrente du même contenu. |
 | `storage_batch_operations` | `changes` | Appliquez jusqu’à 100 changements en une transaction. Chaque entrée porte `path`, `expected_sha256` et `operation` (`rename`, `copy`, `trash`, `archive` ou `restore`). Ajoutez `destination` pour `rename` ou `copy`. |
 | `storage_trash_file` | `path`, `expected_sha256` | Libérez le chemin tout en gardant un `trash_id` et l’historique récupérable. |
 | `storage_restore_trash` | `trash_id`, `destination=null` | Restaurez un fichier de la corbeille à un chemin libre. |
 | `storage_restore_version` | `path`, `version_id`, `expected_sha256` actuel | Réactivez une ancienne révision et gardez la révision déplacée dans l’historique. |
-| `storage_prepare_upload` | `path`, `size`, `sha256`, `direct=false`, `compression="none"` | Réservez un upload découpé et récupérez l’identifiant et la taille des parties. |
+| `storage_prepare_upload` | `path`, `size`, `sha256`, `direct=false`, `compression="none"`, `policy="create_only"`, `expected_sha256=null` | Réservez un upload découpé et récupérez l’identifiant et la taille des parties. |
 | `storage_upload_part` | `upload_id`, `position`, `data_base64` | Envoyez une partie. La première position vaut zéro. |
 | `storage_sign_upload_part` | `upload_id`, `position` | Pour un upload préparé avec `direct=true`, obtenez une URL PUT et respectez le `Content-Length` indiqué. |
-| `storage_transfer_status` | `upload_id`, `position=0`, `limit=20` | Retrouvez les parties reçues avant de reprendre un envoi interrompu. |
+| `storage_transfer_status` | `upload_id`, `position=0`, `limit=20` | Retrouvez les parties reçues. Si l’état vaut `finalizing`, relancez `storage_complete_upload` avec le même identifiant pour terminer la rétention sans renvoyer le fichier. |
 | `storage_complete_upload` | `upload_id` | Vérifiez la taille et le SHA-256 puis publiez le fichier assemblé. |
 | `storage_abort_upload` | `upload_id` | Annulez un envoi inachevé et libérez sa réservation. |
 | `storage_share_file` | `path`, `seconds=300` | Créez un lien temporaire vers une copie des octets d’origine. |
 | `storage_export_file` | `path`, `expected_sha256`, `seconds=300` | Exportez une révision précise avec ses métadonnées et un lien révocable. |
 | `storage_revoke_share` | `share_id` | Révoquez un lien de partage avant son expiration. |
 
-Pour créer un fichier de plus de 256 Kio, appelez `storage_prepare_upload`
+Pour créer un fichier dépassant le budget inline, appelez `storage_prepare_upload`
 avec un chemin libre et récupérez `id` et `part_size`. Envoyez les parties
 numérotées à partir de zéro par `storage_upload_part` ou, en mode `direct`, par
 les URL PUT de `storage_sign_upload_part`. Terminez avec

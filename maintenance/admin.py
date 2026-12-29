@@ -38,12 +38,72 @@ class Admin:
         return ids[0]
     def inspect(self,service):
         cid=self.cid(service); return json.loads(self.run(['docker','inspect',cid]).stdout)[0]
-    def status(self):
+
+    def gateway_alive(self):
+        for endpoint in ("live", "health"):
+            result = self.run(
+                [
+                    "curl",
+                    "-sS",
+                    "--max-time",
+                    "5",
+                    "-o",
+                    "/dev/null",
+                    "-w",
+                    "%{http_code}",
+                    f"http://127.0.0.1:{self.mcp_port}/{endpoint}",
+                ],
+                check=False,
+                timeout=10,
+            )
+            code = result.stdout.strip()
+            if result.returncode:
+                return False
+            if endpoint == "live" and code == "404":
+                continue
+            return code == "200"
+        return False
+
+    def storage_status(self):
+        try:
+            result = self.run(
+                ['curl', '-sS', '--max-time', '5', f'http://127.0.0.1:{self.mcp_port}/health'],
+                check=False,
+                timeout=10,
+            )
+            if result.returncode:
+                return {'ok': False}
+            status = json.loads(result.stdout)['storage']
+            if not isinstance(status, dict) or any(
+                type(status.get(key)) is not bool for key in ('ok', 'configured')
+            ):
+                return {'ok': False}
+            return {
+                key: status[key]
+                for key in (
+                    'ok',
+                    'configured',
+                    'scheduler_stalled',
+                    'worker_alive',
+                    'discovery_stalled',
+                    'watch_errors',
+                    'runner_compatible',
+                    'history_ok',
+                    'degraded',
+                )
+                if type(status.get(key)) is bool
+            }
+        except (ValueError, KeyError, TypeError, OSError, subprocess.SubprocessError):
+            return {'ok': False}
+
+    def status(self, *, probe=True):
         result={}
         for name in sorted(SERVICES):
             try:
                 x=self.inspect(name); state=x['State']; result[name]={'status':state['Status'],'health':state.get('Health',{}).get('Status'),'image_id':x['Image'],'restarts':x.get('RestartCount',0)}
             except Exception: result[name]={'status':'missing_or_unavailable'}
+        if probe and result['gateway'].get('status')=='running':
+            result['gateway']['storage'] = self.storage_status()
         return {'mode':self.mode,'services':result,'backups':sorted(p.name for p in self.backups.glob('*.qcow2'))}
     def wait(self,service,seconds=180):
         end=time.monotonic()+seconds
@@ -137,10 +197,10 @@ class Admin:
             if op=='watchdog':
                 restarted=[]
                 for name in ('runner','gateway'):
-                    state=self.status()['services'][name]
+                    state=self.status(probe=False)['services'][name]
                     if state.get('status')!='running': self.failures[name]=0; continue
                     bad=state.get('health')=='unhealthy'
-                    if name=='gateway': bad=self.run(['curl','-fsS','--max-time','5',f'http://127.0.0.1:{self.mcp_port}/health'],check=False,timeout=10).returncode!=0
+                    if name=='gateway': bad=not self.gateway_alive()
                     self.failures[name]=self.failures.get(name,0)+1 if bad else 0
                     if self.failures[name]>=3 and time.monotonic()-self.last_restart.get(name,-10000)>600:
                         self.last_restart[name]=time.monotonic(); self.failures[name]=0
@@ -149,7 +209,7 @@ class Admin:
             if op=='repair':
                 repaired=[]
                 for name in ('runner','gateway'):
-                    state=self.status()['services'][name]
+                    state=self.status(probe=False)['services'][name]
                     # Respect intentional stops. Recreate missing services only on explicit repair.
                     if state['status']=='missing_or_unavailable': self.compose('up','-d','--no-deps','--no-build',name); repaired.append(name)
                     elif state['health']=='unhealthy' or state['status'] in ('exited','dead'):

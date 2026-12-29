@@ -1,5 +1,6 @@
 """Run when gateway requirements are installed; exercises real MCP transport, not Keycloak."""
 import importlib.util
+import asyncio
 import os
 import sys
 import time
@@ -37,20 +38,23 @@ async def test_gateway_protocol(monkeypatch, serve_app):
         assert response.status_code==200 and 'result' in response.json(),response.text
         response=await client.post('/mcp',json={'jsonrpc':'2.0','id':2,'method':'tools/list'},headers=headers)
         assert 'execute_command' in [t['name'] for t in response.json()['result']['tools']]
+        assert all(t["inputSchema"].get("additionalProperties") is False for t in response.json()["result"]["tools"])
+        invalid=await client.post('/mcp',json={'jsonrpc':'2.0','id':10,'method':'tools/call','params':{'name':'list_files','arguments':{'limt':10}}},headers=headers)
+        assert invalid.json()["result"]["isError"]
         response=await client.post('/mcp',json={'jsonrpc':'2.0','id':3,'method':'tools/call','params':{'name':'execute_command','arguments':{'command':'printf sandbox-ok'}}},headers=headers)
         assert 'sandbox-ok' in response.text and not response.json()['result'].get('isError'),response.text
 
 
-@pytest.mark.parametrize("configured", [False, True])
+@pytest.mark.parametrize("configured,encrypted", [(False, False), (True, False), (True, True)])
 @pytest.mark.anyio
-async def test_file_explorer_keeps_workspace_and_cloud_separate(monkeypatch, tmp_path, configured, serve_app, local_s3):
+async def test_file_explorer_keeps_workspace_and_cloud_separate(monkeypatch, tmp_path, configured, encrypted, serve_app, local_s3):
     import cloud_catalog
     from mcp_storage import S3
 
     from gateway import cloud_files
 
     for key in list(os.environ):
-        if key.startswith("UNIVERSAL_SANDBOX_B2_"):
+        if key.startswith(("UNIVERSAL_SANDBOX_B2_", "UNIVERSAL_SANDBOX_STORAGE_KEYRING")):
             monkeypatch.delenv(key)
     for key, value in {
         "PUBLIC_BASE_URL": "https://sandbox.example.com",
@@ -63,22 +67,40 @@ async def test_file_explorer_keeps_workspace_and_cloud_separate(monkeypatch, tmp
     }.items():
         monkeypatch.setenv(key, value)
 
+    if encrypted:
+        import base64
+        import json
+        monkeypatch.setenv("UNIVERSAL_SANDBOX_STORAGE_KEYRING", json.dumps({
+            "active": "test", "keys": {"test": base64.b64encode(os.urandom(32)).decode()},
+        }))
     _, fake_s3 = local_s3
     provider = S3("archive", "us-east-1", "https://s3.example.test", "test", "test")
     monkeypatch.setattr(cloud_catalog, "Operator", fake_s3)
     monkeypatch.setattr(S3, "from_env", lambda *_: provider if configured else None)
     register = cloud_files.register_cloud_files
-    watch_id = None
+    from runner import app as runner_app
+    workspace_dir = tmp_path / "workspace"
+    workspace_dir.mkdir()
+    monkeypatch.setattr(runner_app.core, "ROOT", workspace_dir)
+    monkeypatch.setattr(runner_app, "RUNNER_TOKEN", "test-runner-token")
+    source = workspace_dir / "watch"
+    source.mkdir()
+    (source / "episode.txt").write_text("watched production")
+    (source / "ignore.tmp").touch()
+    if not encrypted:
+        (source / "empty").mkdir()
 
-    def test_cloud(server, root, meta):
-        nonlocal watch_id
-        cloud = register(server, tmp_path / "cloud", meta)
+    fail_first = configured and not encrypted
+    if fail_first:
+        monkeypatch.setenv("UNIVERSAL_SANDBOX_B2_BUCKET_NAME","test")
+    def test_cloud(server, root, meta, runner):
+        nonlocal fail_first
+        if fail_first:
+            fail_first = False
+            raise OSError("Temporary storage outage")
+        cloud = register(server, tmp_path / "cloud", meta, runner)
         if cloud is not None:
             cloud.storage.save("cloud-only.txt", b"cloud production")
-            source = tmp_path / "watch"
-            source.mkdir()
-            (source / "episode.txt").write_text("watched production")
-            watch_id = cloud.storage.backups.watch(source, "incoming")
         return cloud
 
     monkeypatch.setattr(cloud_files, "register_cloud_files", test_cloud)
@@ -118,9 +140,10 @@ async def test_file_explorer_keeps_workspace_and_cloud_separate(monkeypatch, tmp
         }
 
     monkeypatch.setattr(module, "call", workspace_call)
-    async with serve_app(module.app) as url, httpx.AsyncClient(
+    async with serve_app(runner_app.app) as runner_url, serve_app(module.app) as url, httpx.AsyncClient(
         base_url=url, headers={"Host": "sandbox.example.com"}, timeout=10, trust_env=False,
     ) as client:
+        module.WORKSPACE.base = runner_url
         async def rpc(method, params=None, *, token=owner_token, rejected=False):
             headers = {"Accept": "application/json, text/event-stream"}
             if token is not None:
@@ -138,8 +161,33 @@ async def test_file_explorer_keeps_workspace_and_cloud_separate(monkeypatch, tmp
             assert not result.get("isError"), result
             return result
 
+        if configured and not encrypted:
+            assert (await client.get("/health")).status_code == 503
+            assert (await client.get("/live")).status_code == 200
+            assert not any(t.name.startswith("storage_") for t in await module.mcp.list_tools())
+            async with asyncio.timeout(12):
+                while module.CLOUD_COPIES is None:
+                    await asyncio.sleep(.1)
+        assert (await client.get("/health")).status_code == 200
+        assert (await client.get("/live")).status_code == 200
+        if configured:
+            def unavailable():
+                raise OSError("Private provider details")
+            with monkeypatch.context() as change:
+                change.setattr(module.CLOUD_STORAGE.storage.admin, "health", unavailable)
+                response = await client.get("/health")
+                assert response.status_code == 503 and "Private provider details" not in response.text
+                assert (await client.get("/live")).status_code == 200
+            with monkeypatch.context() as change:
+                change.setattr(module.CLOUD_STORAGE.storage.admin, "health",
+                               lambda: {"watches": False, "history": False})
+                status = (await client.get("/health")).json()["storage"]
+                assert status["degraded"] and status["watch_errors"] and not status["history_ok"]
+                change.setattr(module.WORKSPACE, "compatible", lambda: False)
+                assert (await client.get("/health")).status_code == 503
+                assert (await client.get("/live")).status_code == 200
         tools = {t["name"]: t for t in (await rpc("tools/list"))["tools"]}
-        assert gate.assert_inventory(list(tools.values()), "sandbox", require_cloud=configured) is configured
+        assert gate.assert_inventory(list(tools.values()), "sandbox", require_cloud=configured, encrypted=encrypted) is configured
         tool = tools["open_file_manager"]
         assert tool["annotations"]["readOnlyHint"]
         assert tool["_meta"]["securitySchemes"] == [{"type": "oauth2", "scopes": ["sandbox:execute"]}]
@@ -160,12 +208,14 @@ async def test_file_explorer_keeps_workspace_and_cloud_separate(monkeypatch, tmp
         }
         assert catalog["id"] == "cloud" and catalog["available"] is configured
         if configured:
-            assert {"list_files", "download_file", "rename_file", "trash_file", "restore_trash", "export_file"} <= set(catalog["actions"])
+            assert {"list_files", "download_file", "rename_file", "trash_file", "restore_trash"} <= set(catalog["actions"])
+            assert ("export_file" in catalog["actions"]) != encrypted
         else:
             assert not catalog["actions"]
         assert manifest["copies"] == ([{
             "source": "local", "destination": "cloud",
             "submit_tool": "copy_workspace_file_to_cloud", "status_tool": "cloud_copy_status",
+            "restore_tool": "restore_cloud_file_to_workspace", "release_tool": "release_workspace_file", "options": True,
         }] if configured else [])
         local = await rpc("tools/call", {"name": "list_files", "arguments": {"limit": 100}})
         assert [f["name"] for f in local["structuredContent"]["entries"]] == ["local-only.txt"]
@@ -194,11 +244,86 @@ async def test_file_explorer_keeps_workspace_and_cloud_separate(monkeypatch, tmp
             assert (await storage_call("stats"))["files"] == 2
             assert (await storage_call("list_jobs", limit=1))["result"] == []
             assert (await storage_call("backup_status"))["state"] == "idle"
-            assert (await storage_call("watch_status", watch=watch_id))["generation"] == 0
-            assert (await storage_call("scan_watch", watch=watch_id, force=True))["result"]
-            (job,) = (await storage_call("run_pending_watches", limit=1, timeout=5))["result"]
-            assert (await storage_call("job_status", ident=job["id"]))["state"] == "done"
+            before_watch = await storage_call("transfer_diagnostics")
+            watch = await storage_call("watch_folder", source="watch",destination="incoming",
+                                       policy="versioned", delete_remote=True, exclude=["**/*.tmp"])
+            watch_id = watch["id"]
+            assert watch["source"] == "watch" and watch["provider"] == "workspace"
+            assert (await storage_call("list_watches"))["result"][0]["id"] == watch_id
+            assert tools["storage_scan_watch"]["inputSchema"]["additionalProperties"] is False
+            if encrypted:
+                # Reproduce a completed file from a previous pass. Resuming
+                # must still discover an empty folder created while paused.
+                async with asyncio.timeout(10):
+                    while True:
+                        previous = await storage_call("watch_status", watch=watch_id)
+                        assert not previous["error"], previous
+                        if previous["counts"].get("done") and previous["next_at"]:
+                            break
+                        await asyncio.sleep(.1)
+            assert (await storage_call("pause_watch", watch=watch_id))["paused"]
+            if encrypted:
+                (source / "empty").mkdir()
+            updated = await storage_call("update_watch", watch=watch_id, policy="latest_only",interval_seconds=1)
+            assert updated["policy"] == "latest_only"
+            await storage_call("resume_watch", watch=watch_id)
+            async with asyncio.timeout(10):
+                while True:
+                    status = await storage_call("watch_status", watch=watch_id)
+                    assert not status["error"], status
+                    # A completed file can predate the pause. Wait for the
+                    # new discovery pass and the transfer independently.
+                    if (status["generation"] > updated["generation"]
+                            and not status["scanning"] and status["next_at"] > 0
+                            and status["counts"].get("done")):
+                        break
+                    await asyncio.sleep(0.1)
             assert (await storage_call("read_text", path="incoming/episode.txt"))["text"] == "watched production"
+            after_watch = await storage_call("transfer_diagnostics")
+            for counter in ("range_source_bytes", "verified_bytes"):
+                assert after_watch[counter] - before_watch[counter] >= len(b"watched production")
+            tree = (await storage_call("tree"))["paths"]
+            assert "incoming/empty/" in tree and "incoming/ignore.tmp" not in tree
+            watched = (await rpc("tools/call", {"name":"cloud_copy_status",
+                "arguments":{"path":"watch/episode.txt"}}))["structuredContent"]["copy"]
+            assert watched and watched["current"] and watched["path"]=="incoming/episode.txt"
+            await rpc("tools/call", {"name":"release_workspace_file",
+                "arguments":{"path":"watch/episode.txt","expected_sha256":watched["sha256"]}})
+            assert not (source / "episode.txt").exists()
+            await storage_call("scan_watch",watch=watch_id,force=True)
+            assert (await storage_call("read_text", path="incoming/episode.txt"))["text"]=="watched production"
+            await storage_call("unwatch", watch=watch_id)
+            job = (await rpc("tools/call", {"name":"restore_cloud_file_to_workspace",
+                "arguments":{"path":"incoming/episode.txt","destination":"restored/episode.txt"}}))["structuredContent"]
+            async with asyncio.timeout(10):
+                while (await storage_call("job_status",ident=job["id"]))["state"] != "done":
+                    await asyncio.sleep(0.1)
+            assert (await storage_call("job_status",ident=job["id"]))["destination"]=="restored/episode.txt"
+            original = workspace_dir / "restored/episode.txt"
+            assert original.read_text() == "watched production"
+            async def invoke(name, **args):
+                return (await rpc("tools/call", {"name": name, "arguments": args}))["structuredContent"]
+            source_path = "restored/episode.txt"
+            target = "library/episode.txt"
+            await invoke("copy_workspace_file_to_cloud", path=source_path, destination=target, policy="versioned")
+            async with asyncio.timeout(10):
+                while True:
+                    receipt = (await invoke("cloud_copy_status", path=source_path))["copy"]
+                    assert receipt["state"] not in ("failed", "cancelled"), receipt
+                    if receipt["state"] == "copied":
+                        break
+                    await asyncio.sleep(.1)
+            assert receipt["current"] is True and receipt["job_id"]
+            sha = (await storage_call("verify_integrity", path=target))["sha256"]
+            assert sha == receipt["sha256"]
+            assert (await invoke("release_workspace_file", path=source_path, expected_sha256=sha))["released"]
+            assert not original.exists()
+            assert (await invoke("cloud_copy_status", path=source_path))["copy"]["current"] is False
+            restore = await invoke("restore_cloud_file_to_workspace", path=target, destination=source_path, expected_sha256=sha)
+            async with asyncio.timeout(10):
+                while (await storage_call("job_status",ident=restore["id"]))["state"] != "done":
+                    await asyncio.sleep(.1)
+            assert original.read_text() == "watched production"
             audit = await storage_call("audit_recovery", limit=10)
             assert audit["tree_matches"] and all(not item["issues"] for item in audit["items"])
             copy_tool = tools["copy_workspace_file_to_cloud"]
@@ -213,3 +338,17 @@ async def test_file_explorer_keeps_workspace_and_cloud_separate(monkeypatch, tmp
             await rpc("tools/call", {"name": "copy_workspace_file_to_cloud", "arguments": {"path": "local-only.txt"}}, token=None, rejected=True)
         else:
             assert "copy_workspace_file_to_cloud" not in tools
+
+
+def test_readme_covers_the_cloud_inventory_and_factory_pins_same_sdk():
+    import runpy
+    root = Path(__file__).resolve().parents[1]
+    contract = runpy.run_path(str(root / "scripts/check-mcp-integration.py"))
+    manual = (root / "README.md").read_text()
+    for name in contract["SANDBOX_CLOUD_READ"] | contract["SANDBOX_CLOUD_WRITE"]:
+        assert f"`{name}`" in manual
+    def pin(relative):
+        sdk, = [line for line in (root / relative).read_text().splitlines() if line.startswith("mcp-storage")]
+        assert "encryption" in sdk and "#sha256=" in sdk
+        return sdk.partition(" @ ")[2]
+    assert pin("gateway/requirements.txt") == pin("maintenance/template/requirements.txt")

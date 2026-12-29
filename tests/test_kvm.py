@@ -78,6 +78,19 @@ def test_seed_contents(tmp_path,monkeypatch):
     assert set(captured)=={'user-data','meta-data','runner.env','app.py','core.py'}
     assert 'instance-id: universal-sandbox-v1' in captured['meta-data']
     assert 'RUNNER_TOKEN=private-runner-token' in captured['runner.env']
+    # The startup script in an existing disk installs these two files only.
+    guest = tmp_path / "existing-guest"
+    guest.mkdir()
+    for name in ("app.py", "core.py"):
+        (guest / name).write_text(captured[name])
+    subprocess.run(
+        [sys.executable, "-I", "-B", "-c",
+         "import sys; sys.path.insert(0, '.'); import app; "
+         "assert {'watch_page','restore_file','discard_restore','release_revision'} <= app.OPS.keys(); "
+         "assert app.watch_root('')['identity']"],
+        cwd=guest, check=True, env={**os.environ, "SANDBOX_WORKSPACE": str(guest/"workspace"),
+                                  "SANDBOX_STATE": str(guest/"state")},
+    )
 
 
 def test_upgrade_preserves_credentials_and_can_remove_ceilings(tmp_path):

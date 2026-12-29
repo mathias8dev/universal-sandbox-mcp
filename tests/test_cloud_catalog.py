@@ -81,3 +81,59 @@ def test_empty_legacy_placeholder_allows_startup(cloud_archive, tmp_path):
     assert (remote / cloud_catalog.SDK_CHECKPOINT).is_file()
     assert cloud.storage.list_files().files == []
     cloud.storage.close()
+
+
+@pytest.mark.parametrize("encrypted", [False, True])
+def test_watch_config_quota_and_lazy_audit_after_volume_loss(cloud_archive, tmp_path, monkeypatch, encrypted):
+    import base64
+
+    if encrypted:
+        monkeypatch.setenv("UNIVERSAL_SANDBOX_STORAGE_KEYRING", json.dumps({
+            "active":"test", "keys":{"test":base64.b64encode(b"k"*32).decode()},
+        }))
+    class Source:
+        def identify(self, root):
+            return "root-a"
+
+        def access(self, source):
+            raise AssertionError("Unexpected transfer")
+
+        def sink(self, *args):
+            raise AssertionError("Unexpected restore")
+
+    runner = Source()
+    first = cloud_files.register_cloud_files(FastMCP("first"), tmp_path / "first", {}, runner)
+    assert first
+    with closing(first.storage) as store:
+        store.admin.set_quota(100000)
+        store.save("movie", b"sample" * 10000)
+        cfg = store.backups.watch_folder("local", "remote", exclude=["*.tmp"], release_local=True)
+        from gateway.cloud_copy import CloudCopies, SourceVersion, CopyMode
+        import hashlib
+        blob = b"private local sample"
+        runner.version = lambda path: SourceVersion(hashlib.sha256(blob).hexdigest(),len(blob))
+        runner.blocks = lambda *args: (part for part in [blob])
+        copies = CloudCopies(first.root, store, runner)
+        copies.submit("source.mp4","movies/file.mp4",mode=CopyMode.SNAPSHOT)
+        copies._copy(copies._claim())
+        completed, = store.jobs.run_pending()
+        assert completed.state == "done"
+    cold = cloud_files.register_cloud_files(FastMCP("cold"), tmp_path / "cold", {}, runner)
+    assert cold
+    with closing(cold.storage) as store:
+        assert store.admin.quota().limit_bytes == 100000
+        copies = CloudCopies(cold.root, store, runner)
+        receipt = copies.status("source.mp4").copy
+        assert receipt.current and receipt.job_id == completed.id
+        assert store.jobs.status(receipt.job_id) == completed
+        assert receipt.path == "movies/file.mp4" and receipt.mode == CopyMode.SNAPSHOT
+        assert store.jobs.run_pending() == []
+        restored = store.backups.status(cfg.id)
+        assert restored.paused and restored.release_local and restored.exclude == ["*.tmp"]
+        assert not store.admin.audit_recovery().items[0].issues
+        assert not store.backups.resume(cfg.id).paused
+        store.backups.unwatch(cfg.id)
+    third = cloud_files.register_cloud_files(FastMCP("third"), tmp_path / "third", {}, runner)
+    assert third
+    with closing(third.storage) as store:
+        assert not store.backups.list_watches()

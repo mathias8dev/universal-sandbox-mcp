@@ -314,10 +314,44 @@ class MCPRegistry:
             except (ValueError,RuntimeError,OSError) as e: results.append({'name':n,'ok':False,'error':str(e)})
         return results
 
-    def health(self,name):
-        d=self.discover(name)
-        return {'name':name,'ok':True,'revision':d['revision'],'protocol':d['protocol'],'tool_count':len(d['tools']),
-                'note':'MCP handshake and discovery verified; no business action executed.'}
+    def health(self, name):
+        d = self.discover(name)
+        status = {
+            'name': name,
+            'ok': True,
+            'revision': d['revision'],
+            'protocol': d['protocol'],
+            'tool_count': len(d['tools']),
+            'note': 'MCP handshake and discovery verified. Worker status was not checked.',
+        }
+        for tool in d["tools"]:
+            if (
+                tool["name"] != "ping"
+                or tool["approved_mode"] != "read"
+                or not tool["read_only_eligible"]
+                or tool["inputSchema"].get("required")
+            ):
+                continue
+            schema = tool.get("outputSchema")
+            props = schema.get("properties") if isinstance(schema, dict) else None
+            if (
+                not isinstance(props, dict)
+                or not isinstance(props.get("storage_ok"), dict)
+                or props["storage_ok"].get("type") != "boolean"
+            ):
+                continue
+            # Reuse the revision and schema checks of the normal invocation path.
+            result = self.invoke(name, "ping", {}, "read")
+            body = result.get("structuredContent")
+            ok = (
+                result["ok"]
+                and result["revision"] == d["revision"]
+                and isinstance(body, dict)
+                and body.get("storage_ok") is True
+            )
+            status.update(ok=ok, storage_ok=ok, note="Discovery and approved storage ping checked.")
+            break
+        return status
 
     def dependencies(self,name):
         self.endpoint(name); cfg=self.config(); declared=cfg['dependencies'].get(name,[])

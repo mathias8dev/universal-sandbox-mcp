@@ -20,7 +20,10 @@ FILES += (
     'gateway/Dockerfile', 'gateway/requirements.txt', 'gateway/app.py', 'gateway/security.py',
     'gateway/cloud_files.py', 'gateway/cloud_copy.py', 'gateway/cloud_catalog.py',
     'maintenance/template/Dockerfile', 'maintenance/template/requirements.txt', 'maintenance/template/app.py',
-    'runner/app.py', 'runner/core.py',
+    'runner/app.py', 'runner/core.py', 'runner/Dockerfile',
+    'maintenance/jobs.py', 'compose.kvm.yml', 'compose.kvm.ssh.yml', 'compose.gpu.yml',
+    'kvm/Dockerfile', 'kvm/guest-install.sh', 'kvm/guest-start.sh', 'kvm/launch.py',
+    'kvm/sandbox-bootstrap.service', 'kvm/sandbox-runner.service',
 )
 # The GPU policy is applied separately by setup:gpu after a hardware probe.
 OPERATOR_CONFIG = ('deploy/factory-registry.json',)
@@ -162,7 +165,7 @@ def main():
         if subprocess.run([sys.executable,str(ROOT/'scripts/check-maintenance.py')],cwd=runtime).returncode==0: break
         if attempt<11: time.sleep(5)
     else: raise RuntimeError('Services restarted but local verification failed; inspect journalctl. Backup retained at '+str(backup))
-    print('V3.3 reconciliation complete. Reconnect both OAuth plugins in ChatGPT; no tunnel or KVM restart needed.')
+    print('Source reconciliation complete. Rebuild the runner before the gateway to activate storage changes. Rebuilding the KVM runner restarts the VM.')
 
 if __name__=='__main__':
     try: main()

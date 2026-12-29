@@ -73,12 +73,18 @@ def test_runner_http(workspace,monkeypatch):
         assert result.json()['stdout']['data']=='works'
 
 @pytest.mark.skipif(not shutil.which('tmux'),reason='tmux not installed in test runtime')
-def test_terminal(workspace):
+def test_terminal(workspace,monkeypatch):
+    # Use a clean shell, independent of the developer's interactive startup scripts.
+    monkeypatch.setenv('HOME',str(workspace))
     name=core.terminal_open()['terminal_id']
     try:
-        core.terminal_send(name,'export TESTVAR=42'); time.sleep(.2)
-        core.terminal_send(name,'printf "PERSIST-%s\\n" "$TESTVAR"'); time.sleep(.2)
-        assert 'PERSIST-42' in core.terminal_read(name)['output']
+        core.terminal_send(name,'export TESTVAR=42')
+        core.terminal_send(name,'printf "PERSIST-%s\\n" "$TESTVAR"')
+        deadline=time.monotonic()+5
+        while 'PERSIST-42' not in core.terminal_read(name)['output']:
+            if time.monotonic()>=deadline:
+                pytest.fail('The terminal did not preserve the exported variable')
+            time.sleep(.05)
     finally: core.terminal_close(name)
 
 
@@ -105,3 +111,40 @@ def test_list_jobs_pagination(workspace,monkeypatch):
         d=core.JOBS/str(i);d.mkdir();core.store(d,{'started_at':i,'job_id':str(i)})
     assert [s['job_id'] for s in core.list_jobs(limit=0)]==['2','1','0']
     assert [s['job_id'] for s in core.list_jobs(limit=1,offset=1)]==['1']
+
+
+def test_interrupted_job_survives_corrupt_neighbor(workspace, caplog):
+    bad = core.JOBS / ("a" * 32)
+    bad.mkdir()
+    (bad / "status.json").write_text("{")
+    good = core.JOBS / ("b" * 32)
+    good.mkdir()
+    core.store(good, dict(state="running", started_at=10))
+    core.recover()
+    assert [j["state"] for j in core.list_jobs()] == ["interrupted"]
+    assert caplog.records and (bad / "status.json").read_text() == "{"
+
+
+@pytest.mark.parametrize("limit", [1, 2, 3, 4, 5])
+def test_text_pages_preserve_utf8_and_offsets(workspace, limit):
+    p = workspace / "info"
+    text = "éà·🎬中 fin"
+    p.write_text(text)
+    result = ""
+    offset = 0
+    while offset < p.stat().st_size:
+        page = core.read_chunk(p, offset, limit)
+        assert page["next_offset"] > offset
+        result += page["data"]
+        offset = page["next_offset"]
+    assert result == text
+
+
+def test_listing_cursor_detects_changed_directory(workspace):
+    for name in ("b", "c", "d"):
+        (workspace / name).touch()
+    page = core.list_files(limit=1)
+    assert core.list_files(limit=1, offset=1, revision=page["revision"])["entries"][0]["name"] == "c"
+    (workspace / "a").touch()
+    with pytest.raises(ValueError, match="changed"):
+        core.list_files(limit=1, offset=1, revision=page["revision"])

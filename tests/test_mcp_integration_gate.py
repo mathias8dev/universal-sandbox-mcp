@@ -47,7 +47,18 @@ def test_optional_cloud_file_inventory():
          'annotations': {'readOnlyHint': name in m.SANDBOX_CLOUD_READ}}
         for name in sorted(m.SANDBOX_CLOUD_READ | m.SANDBOX_CLOUD_WRITE)
     ]
-    assert m.assert_inventory(tools('sandbox') + cloud, 'sandbox', require_cloud=True)
+    inventory=tools("sandbox")+cloud
+    for tool in inventory:
+        fields={
+            "storage_watch_folder":"provider policy delete_remote release_local interval_seconds exclude",
+            "storage_update_watch":"watch policy delete_remote release_local",
+            "storage_set_metadata":"expected_metadata expected_sha256",
+            "storage_list_jobs":"after limit recent_first",
+            "copy_workspace_file_to_cloud":"destination policy mode",
+            "list_files":"revision offset limit",
+        }.get(tool["name"],"").split()
+        tool["inputSchema"].update(properties={field:{} for field in fields},additionalProperties=False)
+    assert m.assert_inventory(inventory, 'sandbox', require_cloud=True)
     with pytest.raises(m.CheckError, match='Cloud tool inventory is missing'):
         m.assert_inventory(tools('sandbox'), 'sandbox', require_cloud=True)
     with pytest.raises(m.CheckError, match='Incomplete cloud'):
@@ -246,3 +257,32 @@ def test_real_sdk_list_result_formats(monkeypatch):
         for count in (0,1,3):
             records[:]=[child_record(f'test-{i}') for i in range(count)]
             assert session.call('list_mcps',{})==records
+
+
+def test_gate_rejects_pre_upgrade_schemas_despite_complete_names():
+    cloud = [
+        {
+            "name": name,
+            "description": "Cloud file tool",
+            "inputSchema": {"type": "object", "properties": {}},
+            "annotations": {"readOnlyHint": name in m.SANDBOX_CLOUD_READ},
+        }
+        for name in sorted(m.SANDBOX_CLOUD_READ | m.SANDBOX_CLOUD_WRITE)
+    ]
+    with pytest.raises(m.CheckError, match="contract"):
+        m.assert_inventory(tools("sandbox") + cloud, "sandbox", require_cloud=True)
+
+
+def test_maintenance_gate_rejects_incompatible_bridge_with_healthy_containers():
+    class Session:
+        def call(self, name, args):
+            if name == "list_mcps":
+                return []
+            services = {
+                s: {"status": "running", "health": "healthy"} for s in ("runner", "gateway", "keycloak", "db")
+            }
+            services["gateway"]["storage"] = {"ok": False, "configured": True, "runner_compatible": False}
+            return {"mode": "kvm", "services": services}
+
+    with pytest.raises(m.CheckError, match="storage"):
+        m.check_read(Session(), "maintenance")

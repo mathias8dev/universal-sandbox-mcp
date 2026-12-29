@@ -1,5 +1,6 @@
 """Execution engine. Runs in the dedicated execution container or virtual machine."""
 from __future__ import annotations
+import codecs, hashlib, logging
 import base64, json, os, re, shutil, signal, subprocess, threading, time, uuid
 from pathlib import Path
 
@@ -64,12 +65,25 @@ def status(d: Path) -> dict:
     return json.loads((d / 'status.json').read_text())
 
 
+def saved_jobs():
+    for d in JOBS.iterdir():
+        if not (d / 'status.json').is_file():
+            continue
+        try:
+            record = status(d)
+            if (not isinstance(record,dict) or not isinstance(record.get('state','unknown'),str)
+                    or not isinstance(record.get('started_at'), (int, float))):
+                raise ValueError('Invalid job status')
+        except (ValueError, RecursionError, OSError) as exc:
+            logging.warning('Cannot read job %s (%s)',d.name,type(exc).__name__)
+            continue
+        yield d,record
+
+
 def recover() -> None:
     # A container/service restart cannot resume previous subprocesses.
-    for d in JOBS.iterdir():
-        if not (d / 'status.json').is_file(): continue
-        s = status(d)
-        if s['state'] in ('running', 'cancelling'):
+    for d, s in saved_jobs():
+        if s.get('state') in ('running', 'cancelling'):
             s.update(state='interrupted', finished_at=time.time())
             store(d, s)
 
@@ -111,6 +125,19 @@ def read_chunk(p: Path, offset: int = 0, limit: int = 16384, encoding: str = 'te
         f.seek(offset)
         raw = f.read(limit if limit else -1)
         size = os.fstat(f.fileno()).st_size
+        if encoding == 'text' and offset+len(raw)<size:
+            # Leave a split code point for the next page. If it is the first
+            # character, finish it now so even a one-byte page makes progress.
+            _, consumed = codecs.utf_8_decode(raw, 'replace', False)
+            if consumed:
+                raw = raw[:consumed]
+            elif raw:
+                for _ in range(4-len(raw)):
+                    raw += f.read(1)
+                    _, consumed=codecs.utf_8_decode(raw, 'replace', False)
+                    if consumed:
+                        raw=raw[:consumed]
+                        break
     if encoding not in ('text', 'base64'): raise ValueError('Unsupported encoding')
     return dict(data=raw.decode('utf-8', errors='replace') if encoding == 'text' else base64.b64encode(raw).decode(),
                 encoding=encoding, offset=offset, next_offset=offset+len(raw), size=size, eof=offset+len(raw)>=size)
@@ -155,7 +182,7 @@ def cancel(job_id: str) -> dict:
 def list_jobs(limit: int = 30, offset: int = 0) -> list[dict]:
     if offset < 0: raise ValueError('offset must be >= 0')
     count = bounded(limit, MAX_LIST_ITEMS)
-    return sorted((status(d) for d in JOBS.iterdir() if (d/'status.json').is_file()), key=lambda x:x['started_at'], reverse=True)[offset:offset+count if count else None]
+    return sorted((s for _,s in saved_jobs()), key=lambda x:x['started_at'], reverse=True)[offset:offset+count if count else None]
 
 
 def tmux(*args: str, check: bool = True) -> subprocess.CompletedProcess:
@@ -211,8 +238,14 @@ def terminal_close(terminal_id_value: str) -> dict:
     return {'closed':name}
 
 
-def list_files(path: str = '.', offset: int = 0, limit: int = 200) -> dict:
+def list_files(path: str = '.', offset: int = 0, limit: int = 200, revision: str | None = None) -> dict:
     p = path_for(path)
+    def stamp():
+        info = p.stat()
+        return hashlib.sha256(repr((info.st_dev, info.st_ino, info.st_mtime_ns, info.st_ctime_ns)).encode()).hexdigest()
+    before = stamp()
+    if revision is not None and revision != before:
+        raise ValueError('Directory changed. Restart listing')
     entries = sorted(p.iterdir(),key=lambda x:x.name)
     if offset < 0: raise ValueError('offset must be >= 0')
     count = bounded(limit, MAX_LIST_ITEMS)
@@ -220,7 +253,9 @@ def list_files(path: str = '.', offset: int = 0, limit: int = 200) -> dict:
     result=[]
     for f in selected:
         st=f.lstat(); result.append({'name':f.name,'path':relative(f),'type':'symlink' if f.is_symlink() else 'directory' if f.is_dir() else 'file','size':st.st_size})
-    return {'entries':result,'total':len(entries),'next_offset':max(0,offset)+len(result)}
+    if stamp() != before:
+        raise ValueError('Directory changed. Restart listing')
+    return {'revision':before,'entries':result,'total':len(entries),'next_offset':max(0,offset)+len(result)}
 
 
 def write_file(path: str, data: str, encoding: str = 'text', append: bool = False) -> dict:

@@ -225,3 +225,87 @@ def test_child_oauth_redeploy_reconciles_subject(monkeypatch,existing):
         assert kc.provision('demo',resource)=={'client_id':'factory-demo','client_secret':'old-secret'}
     assert writes==['create' if existing is None else 'update']
     assert maps[0]['config']=={'access.token.claim':'true','lightweight.claim':'true','introspection.token.claim':'true'}
+
+
+def test_rollback_keeps_result_and_fails_job(tmp_path):
+    jobs = Jobs(tmp_path)
+    rollback = {"ok": False, "rolled_back": True}
+    job = jobs.submit("rebuild", lambda log: rollback)
+    jobs.pool.shutdown()
+    status = jobs.get(job["job_id"])
+    assert status["status"] == "failed"
+    assert status["result"] == rollback
+    assert "rolled back" in status["error"]
+
+
+def test_watchdog_uses_liveness_and_status_reports_storage_without_payload(tmp_path, monkeypatch):
+    admin = Admin(tmp_path, "docker", tmp_path / "backups")
+    monkeypatch.setattr(admin, "inspect", lambda _: {"State": {"Status": "running"}, "Image": "test"})
+    calls = []
+
+    def run(args, **kw):
+        calls.append(args[-1])
+        if "%{http_code}" in args:
+            return SimpleNamespace(returncode=0, stdout="200")
+        return SimpleNamespace(
+            returncode=0,
+            stdout=json.dumps(
+                {"storage": {"configured": True, "ok": False, "secret": "test", "workers": {"other": 5}}}
+            ),
+        )
+
+    monkeypatch.setattr(admin, "run", run)
+    assert admin.status()["services"]["gateway"]["storage"] == {"configured": True, "ok": False}
+    assert calls[-1].endswith("/health")
+    for _ in range(4):
+        assert not admin.dispatch("watchdog", {})["restarted"]
+    assert all(url.endswith("/live") for url in calls[1:])
+
+
+def test_job_recovery_isolates_corrupt_record_and_unicode(tmp_path, caplog):
+    from maintenance.jobs import Jobs
+
+    invalid = tmp_path / ("a" * 32 + ".json")
+    invalid.write_text("{")
+    job = "b" * 32
+    (tmp_path / (job + ".json")).write_text(json.dumps({"job_id": job, "status": "running"}))
+    text = "🎬 terminé"
+    (tmp_path / (job + ".log")).write_text(text)
+    jobs = Jobs(tmp_path)
+    assert caplog.records and invalid.read_text() == "{"
+    offset = 0
+    result = ""
+    while offset < len(text.encode()):
+        info = jobs.get(job, offset, 1)
+        assert info["status"] == "interrupted" and info["next_offset"] > offset
+        result += info["log"]
+        offset = info["next_offset"]
+    assert result == text
+
+
+@pytest.mark.parametrize("status", [404, 503])
+def test_watchdog_falls_back_only_for_legacy_gateway(tmp_path, monkeypatch, status):
+    admin = Admin(tmp_path, "docker", tmp_path / "backups")
+    monkeypatch.setattr(admin, "inspect", lambda _: {"State": {"Status": "running"}, "Image": "test"})
+    calls = []
+
+    def run(args, **kw):
+        calls.append(args[-1])
+        code = status if args[-1].endswith("/live") else 200
+        return SimpleNamespace(returncode=0, stdout=str(code))
+
+    monkeypatch.setattr(admin, "run", run)
+    for _ in range(3):
+        result = admin.dispatch("watchdog", {})
+    assert result["restarted"] == (["gateway"] if status == 503 else [])
+    assert sum(url.endswith("/health") for url in calls) == (3 if status == 404 else 0)
+
+
+@pytest.mark.parametrize(
+    "response", [None, [], {}, {"ok": 1}, {"ok": True}, {"ok": False, "configured": "yes"}]
+)
+def test_bad_storage_status_is_not_a_healthy_or_missing_check(tmp_path, monkeypatch, response):
+    admin = Admin(tmp_path, "docker", tmp_path / "backups")
+    result = SimpleNamespace(returncode=0, stdout=json.dumps({"storage": response}))
+    monkeypatch.setattr(admin, "run", lambda *args, **kwargs: result)
+    assert admin.storage_status() == {"ok": False}

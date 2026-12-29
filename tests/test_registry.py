@@ -156,3 +156,16 @@ def test_duplicate_inventory_rejected():
     class Session:
         async def list_tools(self,cursor=None):return SimpleNamespace(tools=[tool()],nextCursor='repeat')
     with pytest.raises(ValueError,match='Duplicate tool'):asyncio.run(all_tools(Session()))
+
+
+def test_only_approved_storage_ping_contributes_to_health(rig):
+    r, f, state, _ = rig
+    state["defs"][0]["inputSchema"]["required"] = []
+    state["defs"][0]["outputSchema"] = {"type": "object", "properties": {"storage_ok": {"type": "boolean"}}}
+    state["result"]["structuredContent"] = {"storage_ok": False, "extra": "private"}
+    assert r.health("audio")["ok"]
+    assert not state["calls"]
+    grant(r)
+    health = r.health("audio")
+    assert health["ok"] is False and health["storage_ok"] is False
+    assert "private" not in str(health)

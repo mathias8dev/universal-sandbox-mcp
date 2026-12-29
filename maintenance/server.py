@@ -106,8 +106,8 @@ def upload_id(value):
     return value
 
 @mcp.tool(meta=META,annotations=WRITE)
-def deploy_mcp(name:str,upload_id_value:str,container_port:int=8000,persistent_data:bool=False,gpu:bool=False)->dict:
-    """Build ZIP with the configured Factory container engine, probe MCP initialize and tools/list, provision OAuth, switch public route only on success. A previous healthy deployment is retained. persistent_data mounts a dedicated /data volume; updating stateful apps causes downtime and rollback does not revert data. gpu=True requests shared NVIDIA CDI access, only when enabled by the host operator. No GPU is attached during build. Use job_status to follow."""
+def deploy_mcp(name:str,upload_id_value:str,container_port:int=8000,persistent_data:bool=True,gpu:bool=False)->dict:
+    """Build ZIP with the configured Factory container engine, probe MCP initialize and tools/list, provision OAuth, switch public route only on success. A previous healthy deployment is retained. persistent_data defaults to a dedicated /data volume. Pass false for a stateless application. When enabled, updating stateful apps causes downtime and rollback does not revert data. gpu=True requests shared NVIDIA CDI access, only when enabled by the host operator. No GPU is attached during build. Use job_status to follow."""
     if gpu and not FACTORY.gpu_policy['enabled']: raise ValueError('Shared GPU is disabled; the host operator must run mise run setup:gpu')
     name=FACTORY.validate_deploy(name,container_port,persistent_data,gpu)
     return submit_upload(name,upload_id_value,'deploy',lambda archive,log:FACTORY.deploy(name,archive,container_port,log,persistent_data,gpu=gpu))
@@ -199,7 +199,7 @@ async def describe_mcp_tool(name:str,tool_name:str)->dict:
 
 @mcp.tool(meta=META,annotations=REGISTRY_READ)
 async def check_mcp_health(name:str)->dict:
-    """Check real MCP initialization and tools/list. Does not execute a child business action or certify its model readiness."""
+    """Check MCP discovery and storage health when the matching read-only ping has been approved."""
     return await asyncio.to_thread(REGISTRY.health,name)
 
 @mcp.tool(meta=META,annotations=REGISTRY_READ)
